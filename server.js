@@ -10750,18 +10750,46 @@ async function ejecutarRescateYCorreccionCodigosSueltosCentralOne({ mode = 'AUTO
             return '';
         };
 
+const extraerOrderIdKzDeObjetoCentralOne = (coObj) => {
+            if (!coObj) return '';
+            const idemp = String(coObj.idempotency_key || coObj.idempotencyKey || '').trim();
+            const nota = String(coObj.note || coObj.notes || coObj.customer_reference || '').trim();
+            const texto = `${idemp} ${nota}`;
+            const match = texto.match(/KZ-\d{6}/i);
+            return match ? match[0].toUpperCase() : '';
+        };
+
+        const mapaOrdenesKzPorId = new Map();
+        const mapaOrdenesKzPorCoUuid = new Map();
+        (ordenesKzTodas || []).forEach(o => {
+            if (o && o.orderId) {
+                const kId = String(o.orderId).trim().toUpperCase();
+                mapaOrdenesKzPorId.set(kId, o);
+                const apiId = String(o.apiOrderId || '').trim();
+                if (apiId && !apiId.startsWith('kz-ord-')) {
+                    mapaOrdenesKzPorCoUuid.set(apiId, o);
+                }
+                (o.algoExecutionState?.processedPartialOrderIds || []).forEach(pId => {
+                    if (pId) mapaOrdenesKzPorCoUuid.set(String(pId).trim(), o);
+                });
+            }
+        });
+
         const tieneHuellaDigitalKemZone = (coObj, fallbackId = '') => {
             const idCheck = String(coObj?.id || fallbackId || '').trim();
             const refCheck = String(coObj?.reference_code || '').trim();
             if ((idCheck && coIdsVinculadosAKemZoneSet.has(idCheck)) || (refCheck && coIdsVinculadosAKemZoneSet.has(refCheck))) {
                 return true;
             }
+            if (extraerOrderIdKzDeObjetoCentralOne(coObj)) {
+                return true;
+            }
             const idemp = String(coObj?.idempotency_key || coObj?.idempotencyKey || '').trim();
-            if (idemp.startsWith('kz-ord-') || /KZ-\d{6}/i.test(idemp)) {
+            if (idemp.startsWith('kz-ord-')) {
                 return true;
             }
             const nota = String(coObj?.note || coObj?.notes || coObj?.customer_reference || '').trim();
-            if (/KemZone\s*(Faltante)?\s*#?KZ-/i.test(nota) || /#KZ-\d{6}/i.test(nota)) {
+            if (/KemZone/i.test(nota)) {
                 return true;
             }
             return false;
@@ -10792,7 +10820,7 @@ async function ejecutarRescateYCorreccionCodigosSueltosCentralOne({ mode = 'AUTO
         const vistosCoId = new Set();
         let ignoradosPortalDirectoCount = 0;
 
-        const agregarCoOrder = (id, ref = '', confirmedKzOrigin = false) => {
+        const agregarCoOrder = (id, ref = '', confirmedKzOrigin = false, kzOrderIdHint = '') => {
             const cleanId = String(id || '').trim();
             if (!cleanId || cleanId.startsWith('VAULT-') || cleanId.startsWith('INTERNAL-') || cleanId.startsWith('MANUAL-') || cleanId.startsWith('API-') || cleanId.startsWith('kz-ord-')) {
                 return;
@@ -10802,7 +10830,8 @@ async function ejecutarRescateYCorreccionCodigosSueltosCentralOne({ mode = 'AUTO
                 coOrdersToInspect.push({
                     id: cleanId,
                     reference_code: ref || cleanId,
-                    confirmedKzOrigin: Boolean(confirmedKzOrigin || coIdsVinculadosAKemZoneSet.has(cleanId))
+                    confirmedKzOrigin: Boolean(confirmedKzOrigin || coIdsVinculadosAKemZoneSet.has(cleanId)),
+                    kzOrderIdHint: String(kzOrderIdHint || '').trim().toUpperCase()
                 });
             }
         };
@@ -10810,7 +10839,7 @@ async function ejecutarRescateYCorreccionCodigosSueltosCentralOne({ mode = 'AUTO
         if (mode === 'BY_ORDER') {
             const qRaw = String(orderQuery || '').trim().replace(/^#/, '');
             if (!qRaw) {
-                return { success: false, statusHttp: 400, error: 'Ingresa la referencia (ej: KZ-800021 o C1-...) o UUID del pedido.' };
+                return { success: false, statusHttp: 400, error: 'Ingresa la referencia (ej: KZ-800021 o CO-ORD-...) o UUID del pedido.' };
             }
 
             const ordKz = await Order.findOne({
@@ -10819,15 +10848,18 @@ async function ejecutarRescateYCorreccionCodigosSueltosCentralOne({ mode = 'AUTO
                     { orderId: `KZ-${qRaw.toUpperCase()}` },
                     { apiOrderId: qRaw }
                 ]
-            }).select('orderId apiOrderId algoExecutionState').lean();
+            }).select('orderId status apiOrderId algoExecutionState').lean();
 
             if (ordKz) {
+                if (ordKz.status === 'EJECUTANDO_API' && typeof sincronizarYRescatarOrdenEnEjecucionKZ === 'function') {
+                    await sincronizarYRescatarOrdenEnEjecucionKZ(ordKz.orderId, true);
+                }
                 let idUsar = String(ordKz.apiOrderId || '').trim();
                 if (!idUsar || idUsar.startsWith('kz-ord-') || idUsar.startsWith('MANUAL-')) {
                     const uuidResuelto = await resolverUuidDesdeIdempotencyKeyKZ(ordKz);
                     if (uuidResuelto) idUsar = uuidResuelto;
                 }
-                if (idUsar) agregarCoOrder(idUsar, ordKz.orderId, true);
+                if (idUsar) agregarCoOrder(idUsar, ordKz.orderId, true, ordKz.orderId);
             }
 
             if (coOrdersToInspect.length === 0) {
@@ -10854,8 +10886,14 @@ async function ejecutarRescateYCorreccionCodigosSueltosCentralOne({ mode = 'AUTO
                 };
             }
         } else {
-            // 🔒 MODO AUTO_SCAN: Resuelve primero cualquier orden de MongoDB (incluyendo las que quedaron con kz-ord-... por timeout como #KZ-800021)
+            // Primero liberar cualquier orden que esté actualmente en EJECUTANDO_API antes de escanear códigos sueltos
+            if (typeof barridoAutomaticoOrdenesEnEjecucionKZ === 'function') {
+                await barridoAutomaticoOrdenesEnEjecucionKZ();
+            }
+
+            // 🔒 MODO AUTO_SCAN: Resuelve órdenes de MongoDB candidatas a rescate (Rechazadas, Canceladas por demora, Cerradas Manualmente o Reemplazadas)
             for (const o of (ordenesKzTodas || [])) {
+                if (o.status === 'EJECUTANDO_API' || o.status === 'EN_PROCESO') continue;
                 let apiId = String(o.apiOrderId || '').trim();
                 if (coOrderIdsEnEjecucionActivaSet.has(apiId)) continue;
 
@@ -10876,11 +10914,11 @@ async function ejecutarRescateYCorreccionCodigosSueltosCentralOne({ mode = 'AUTO
                 }
 
                 if (apiId && !coOrderIdsEnEjecucionActivaSet.has(apiId)) {
-                    agregarCoOrder(apiId, o.orderId, true);
+                    agregarCoOrder(apiId, o.orderId, true, o.orderId);
                 }
                 for (const pid of (o.algoExecutionState?.processedPartialOrderIds || [])) {
                     if (pid && !coOrderIdsEnEjecucionActivaSet.has(String(pid).trim())) {
-                        agregarCoOrder(pid, o.orderId, true);
+                        agregarCoOrder(pid, o.orderId, true, o.orderId);
                     }
                 }
             }
@@ -10900,6 +10938,7 @@ async function ejecutarRescateYCorreccionCodigosSueltosCentralOne({ mode = 'AUTO
                         if (edadMs >= 0 && edadMs < 3 * 60 * 1000) return;
                     }
 
+                    const kzIdDetectado = extraerOrderIdKzDeObjetoCentralOne(coOrd);
                     const vieneConFirmaEnLista = tieneHuellaDigitalKemZone(coOrd, coOrd.id);
                     const listadoTraeMetadatos = (
                         coOrd.note !== undefined ||
@@ -10909,11 +10948,11 @@ async function ejecutarRescateYCorreccionCodigosSueltosCentralOne({ mode = 'AUTO
                     );
 
                     if (vieneConFirmaEnLista) {
-                        agregarCoOrder(coOrd.id, coOrd.reference_code || coOrd.id, true);
+                        agregarCoOrder(coOrd.id, coOrd.reference_code || coOrd.id, true, kzIdDetectado);
                     } else if (listadoTraeMetadatos) {
                         ignoradosPortalDirectoCount++;
                     } else {
-                        agregarCoOrder(coOrd.id, coOrd.reference_code || coOrd.id, false);
+                        agregarCoOrder(coOrd.id, coOrd.reference_code || coOrd.id, false, '');
                     }
                 });
             } catch (eList) {}
@@ -10941,11 +10980,26 @@ async function ejecutarRescateYCorreccionCodigosSueltosCentralOne({ mode = 'AUTO
 
                 if (!check) continue;
 
-                // 🔒 DOBLE CANDADO EN DETALLE COMPLETO (GET /orders/:id):
-                // Si estamos en AUTO_SCAN y al ver el detalle completo del pedido en Central One NO tiene firma de Kem!Zone, lo ignoramos por completo
-                if (mode !== 'BY_ORDER' && !coTarget.confirmedKzOrigin && !tieneHuellaDigitalKemZone(check.raw, coTarget.id)) {
+                const kzIdReal = coTarget.kzOrderIdHint ||
+                                 extraerOrderIdKzDeObjetoCentralOne(check.raw) ||
+                                 (mapaOrdenesKzPorCoUuid.get(coTarget.id)?.orderId || '');
+
+                // 🔒 CANDADO ESTRICTO: Si estamos en AUTO_SCAN y el pedido de Central One NO tiene un ID #KZ-XXXXXX ni está vinculado a ninguna orden de Kem!Zone, es una compra directa de portal/WhatsApp y se ignora al 100%
+                if (mode !== 'BY_ORDER' && !kzIdReal && !coTarget.confirmedKzOrigin && !tieneHuellaDigitalKemZone(check.raw, coTarget.id)) {
                     ignoradosPortalDirectoCount++;
                     continue;
+                }
+
+                // Si el pedido pertenece a una orden #KZ-XXXXXX que todavía está en EJECUTANDO_API, entregárselo al cliente de esa orden en lugar de meterlo al Stock Propio
+                if (kzIdReal) {
+                    const ordVinc = mapaOrdenesKzPorId.get(kzIdReal) || await Order.findOne({ orderId: kzIdReal }).select('orderId status deliveredCode').lean();
+                    if (ordVinc && (ordVinc.status === 'EJECUTANDO_API' || ordVinc.status === 'EN_PROCESO')) {
+                        if (typeof sincronizarYRescatarOrdenEnEjecucionKZ === 'function') {
+                            await sincronizarYRescatarOrdenEnEjecucionKZ(kzIdReal, true);
+                        }
+                        yaEntregadosCount++;
+                        continue;
+                    }
                 }
 
                 if (!Array.isArray(check.codigosPorItem) || check.codigosPorItem.length === 0) {
