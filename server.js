@@ -2250,12 +2250,12 @@ async function guardarCodigosRecuperadosEnStockInterno(ordenDB, listaObjetosCodi
 }
 
 // 🔎 CONSULTAR ESTADO DETALLADO, CÓDIGOS ENTREGADOS Y LÍNEAS FALTANTES EN CENTRAL ONE
-async function verificarYExtraerEntregaCentralOne(coOrderId, headers, poolCards = null, esSteamOrder = false, fallbackUnitUSD = 0, algoState = null) {
+async function verificarYExtraerEntregaCentralOne(coOrderId, headers, poolCards = null, esSteamOrder = false, fallbackUnitUSD = 0, algoState = null, platformGroupHint = '') {
     const resOrder = await axios.get(`${CENTRAL_ONE_BASE_URL}/orders/${encodeURIComponent(coOrderId)}`, {
         headers,
-        timeout: 12000
+        timeout: 15000
     });
-    const coOrder = resOrder.data?.order || resOrder.data;
+    const coOrder = resOrder.data?.order || resOrder.data?.data?.order || resOrder.data?.data || resOrder.data;
     if (!coOrder || !coOrder.status) return { state: 'PROCESSING', deliveredCardsCount: 0, totalCardsRequested: 1 };
 
     const st = String(coOrder.status || '').toLowerCase();
@@ -2264,80 +2264,112 @@ async function verificarYExtraerEntregaCentralOne(coOrderId, headers, poolCards 
     const totalDeliveredCount = lines.reduce((acc, l) => acc + (Number(l.delivered_count) || 0), 0);
     const totalRequestedCount = lines.reduce((acc, l) => acc + (Number(l.quantity) || 1), 0);
 
+    const esCompletadaCO = ['completed', 'delivered', 'fulfilled', 'entregada', 'succeeded', 'done'].includes(st) ||
+                           (totalRequestedCount > 0 && totalDeliveredCount >= totalRequestedCount && st !== 'failed' && st !== 'cancelled' && st !== 'partially_completed');
+
     const batchMeta = (algoState && Array.isArray(algoState.currentBatchItems) && algoState.currentBatchItems.length > 0)
         ? algoState.currentBatchItems
         : (algoState && Array.isArray(algoState.orderedItemsMeta) ? algoState.orderedItemsMeta : []);
 
+    const platGrupo = String(platformGroupHint || algoState?.platformGroup || (esSteamOrder ? 'steam' : '')).toLowerCase();
+
     let codigosPlanos = [];
     let codigosPorItem = [];
 
-    if (totalDeliveredCount > 0 || st === 'completed' || st === 'partially_completed') {
+    const extraerCodigosDesdeEndpointOLineas = async () => {
+        codigosPlanos = [];
+        codigosPorItem = [];
+        let globalCodeIndex = 0;
+        let rawCodeItems = [];
+
         try {
             const resCodes = await axios.get(`${CENTRAL_ONE_BASE_URL}/orders/${encodeURIComponent(coOrderId)}/codes`, {
                 headers,
-                timeout: 12000
+                timeout: 14000
             });
-            const rawCodeItems = resCodes.data?.order?.items || resCodes.data?.items || resCodes.data?.codes || [];
-            let globalCodeIndex = 0;
+            const dCodes = resCodes.data?.order || resCodes.data?.data?.order || resCodes.data?.data || resCodes.data || {};
+            rawCodeItems = dCodes.items || dCodes.codes || resCodes.data?.items || resCodes.data?.codes || (Array.isArray(resCodes.data) ? resCodes.data : []);
+            if (!Array.isArray(rawCodeItems)) rawCodeItems = [];
+        } catch (errCodes) {
+            rawCodeItems = [];
+        }
 
-            rawCodeItems.forEach((ci, itemIdx) => {
-                let rawArr = [];
-                if (Array.isArray(ci?.codes)) rawArr = ci.codes;
-                else if (Array.isArray(ci?.vouchers)) rawArr = ci.vouchers;
-                else if (Array.isArray(ci?.pins)) rawArr = ci.pins;
-                else if (typeof ci === 'string') rawArr = [ci];
-                else if (ci && (ci.code || ci.pin || ci.voucher_code)) rawArr = [ci];
+        // Respaldo: si /codes vino vacío pero las líneas de GET /orders/:id ya traen códigos embebidos
+        if (rawCodeItems.length === 0 && lines.some(l => Array.isArray(l.codes) || Array.isArray(l.vouchers) || Array.isArray(l.pins) || l.code || l.pin || l.voucher_code)) {
+            rawCodeItems = lines;
+        }
 
-                const arrCodes = rawArr.map(extraerStringCodigoDeElementoCO).filter(Boolean);
-                if (arrCodes.length > 0) {
-                    const lineFallback = (ci?.order_item_id && lines.find(l => (l.id || l.order_item_id) === ci.order_item_id))
-                        || ((ci?.catalog_item_id || ci?.product_id) && lines.find(l => (l.catalog_item_id || l.product_id) === (ci.catalog_item_id || ci.product_id)))
-                        || (ci?.sku && lines.find(l => String(l.sku || '').toUpperCase() === String(ci.sku).toUpperCase()))
-                        || (rawCodeItems.length === linesConEntrega.length ? linesConEntrega[itemIdx] : lines[itemIdx])
-                        || {};
+        rawCodeItems.forEach((ci, itemIdx) => {
+            let rawArr = [];
+            if (Array.isArray(ci?.codes)) rawArr = ci.codes;
+            else if (Array.isArray(ci?.vouchers)) rawArr = ci.vouchers;
+            else if (Array.isArray(ci?.pins)) rawArr = ci.pins;
+            else if (Array.isArray(ci?.delivered_codes)) rawArr = ci.delivered_codes;
+            else if (typeof ci === 'string') rawArr = [ci];
+            else if (ci && (ci.code || ci.pin || ci.voucher_code || ci.voucher || ci.key || ci.serial)) rawArr = [ci];
 
-                    const ciEnriquecido = {
-                        ...lineFallback,
-                        ...(typeof ci === 'object' ? ci : {}),
-                        catalog_item_id: ci?.catalog_item_id || ci?.product_id || lineFallback.catalog_item_id || lineFallback.product_id || '',
-                        sku: ci?.sku || lineFallback.sku || '',
-                        product_name: ci?.product_name || ci?.name || lineFallback.product_name || lineFallback.name || '',
-                        unit_price: ci?.unit_price || lineFallback.unit_price || 0
-                    };
+            const arrCodes = rawArr.map(extraerStringCodigoDeElementoCO).filter(Boolean);
+            if (arrCodes.length > 0) {
+                const lineFallback = (ci?.order_item_id && lines.find(l => (l.id || l.order_item_id) === ci.order_item_id))
+                    || ((ci?.catalog_item_id || ci?.product_id) && lines.find(l => (l.catalog_item_id || l.product_id) === (ci.catalog_item_id || ci.product_id)))
+                    || (ci?.sku && lines.find(l => String(l.sku || '').toUpperCase() === String(ci.sku).toUpperCase()))
+                    || (rawCodeItems.length === linesConEntrega.length ? linesConEntrega[itemIdx] : lines[itemIdx])
+                    || {};
 
-                    const metaLinea = emparejarItemCentralOneConMetaKZ(ciEnriquecido, itemIdx, batchMeta, poolCards);
-                    const unitUsdLinea = (metaLinea && Number(metaLinea.unitClientUSD) > 0)
-                        ? Number(metaLinea.unitClientUSD)
-                        : resolverMontoUsdTarjetaDeItemCentralOne(ciEnriquecido, globalCodeIndex, poolCards, algoState, fallbackUnitUSD, itemIdx);
-                    const unitCostLinea = (metaLinea && Number(metaLinea.unitCostUSD) > 0)
-                        ? Number(metaLinea.unitCostUSD)
-                        : Number(lineFallback.unit_price || 0);
+                const ciEnriquecido = {
+                    ...lineFallback,
+                    ...(typeof ci === 'object' ? ci : {}),
+                    catalog_item_id: ci?.catalog_item_id || ci?.product_id || lineFallback.catalog_item_id || lineFallback.product_id || '',
+                    sku: ci?.sku || lineFallback.sku || '',
+                    product_name: ci?.product_name || ci?.name || lineFallback.product_name || lineFallback.name || '',
+                    unit_price: ci?.unit_price || lineFallback.unit_price || 0
+                };
 
-                    const codigosFormateadosItem = [];
-                    const codigosCrudosLimpios = [];
+                const metaLinea = emparejarItemCentralOneConMetaKZ(ciEnriquecido, itemIdx, batchMeta, poolCards);
+                const unitUsdLinea = (metaLinea && Number(metaLinea.unitClientUSD) > 0)
+                    ? Number(metaLinea.unitClientUSD)
+                    : resolverMontoUsdTarjetaDeItemCentralOne(ciEnriquecido, globalCodeIndex, poolCards, algoState, fallbackUnitUSD, itemIdx);
+                const unitCostLinea = (metaLinea && Number(metaLinea.unitCostUSD) > 0)
+                    ? Number(metaLinea.unitCostUSD)
+                    : Number(lineFallback.unit_price || 0);
 
-                    arrCodes.forEach(rawClean => {
-                        globalCodeIndex++;
-                        codigosCrudosLimpios.push(rawClean);
-                        codigosFormateadosItem.push(formatearCodigoConEtiquetaSteam(rawClean, unitUsdLinea, esSteamOrder));
-                    });
+                const codigosFormateadosItem = [];
+                const codigosCrudosLimpios = [];
 
-                    codigosPorItem.push({
-                        lineIndex: itemIdx,
-                        cardId: metaLinea ? metaLinea.cardId : '',
-                        catalogItemId: (metaLinea && metaLinea.centralOneProductId) || ciEnriquecido.catalog_item_id || '',
-                        sku: (metaLinea && metaLinea.sku) || ciEnriquecido.sku || '',
-                        name: (metaLinea && metaLinea.name) || ciEnriquecido.product_name || '',
-                        unitClientUSD: unitUsdLinea,
-                        unitCostUSD: unitCostLinea,
-                        codes: codigosFormateadosItem,
-                        rawCodes: codigosCrudosLimpios
-                    });
+                arrCodes.forEach(rawClean => {
+                    globalCodeIndex++;
+                    codigosCrudosLimpios.push(rawClean);
+                    const formateado = (typeof formatearCodigoConEtiquetaPlataforma === 'function' && (esSteamOrder || (algoState && algoState.isAlgorithmOrder)))
+                        ? formatearCodigoConEtiquetaPlataforma(rawClean, unitUsdLinea, platGrupo || (metaLinea && metaLinea.platformGroup) || 'steam', esSteamOrder)
+                        : formatearCodigoConEtiquetaSteam(rawClean, unitUsdLinea, esSteamOrder);
+                    codigosFormateadosItem.push(formateado);
+                });
 
-                    codigosFormateadosItem.forEach(cStr => codigosPlanos.push(cStr));
-                }
-            });
-        } catch (errCodes) {}
+                codigosPorItem.push({
+                    lineIndex: itemIdx,
+                    cardId: metaLinea ? metaLinea.cardId : '',
+                    catalogItemId: (metaLinea && metaLinea.centralOneProductId) || ciEnriquecido.catalog_item_id || '',
+                    sku: (metaLinea && metaLinea.sku) || ciEnriquecido.sku || '',
+                    name: (metaLinea && metaLinea.name) || ciEnriquecido.product_name || '',
+                    unitClientUSD: unitUsdLinea,
+                    unitCostUSD: unitCostLinea,
+                    codes: codigosFormateadosItem,
+                    rawCodes: codigosCrudosLimpios
+                });
+
+                codigosFormateadosItem.forEach(cStr => codigosPlanos.push(cStr));
+            }
+        });
+    };
+
+    if (totalDeliveredCount > 0 || esCompletadaCO || st === 'partially_completed') {
+        await extraerCodigosDesdeEndpointOLineas();
+        // Si la orden es de códigos PIN y Central One acaba de marcarla 'completed' pero /codes tardó medio segundo en indexar, reintentar 1 vez
+        const requierePinCodigo = Boolean(esSteamOrder || (algoState && algoState.isAlgorithmOrder) || lines.some(l => !l.target_payload));
+        if (esCompletadaCO && codigosPlanos.length === 0 && requierePinCodigo) {
+            await new Promise(r => setTimeout(r, 700));
+            await extraerCodigosDesdeEndpointOLineas();
+        }
     }
 
     const missingLineItems = [];
@@ -2346,7 +2378,7 @@ async function verificarYExtraerEntregaCentralOne(coOrderId, headers, poolCards 
     lines.forEach((l, lineIdx) => {
         const reqQty = Math.max(1, Number(l.quantity) || 1);
         const delQty = Math.max(0, Number(l.delivered_count) || 0);
-        if (delQty < reqQty) {
+        if (delQty < reqQty && !esCompletadaCO) {
             const missingQty = reqQty - delQty;
             const metaFaltante = emparejarItemCentralOneConMetaKZ(l, lineIdx, batchMeta, poolCards);
             const failureCode = String(l.failure?.code || coOrder.failure?.code || '').toLowerCase();
@@ -2372,7 +2404,7 @@ async function verificarYExtraerEntregaCentralOne(coOrderId, headers, poolCards 
         }
     });
 
-    if (st === 'completed') {
+    if (esCompletadaCO) {
         const textoFinal = codigosPlanos.length > 0
             ? codigosPlanos.join('  |  ')
             : `PEDIDO COMPLETADO (${coOrder.reference_code || 'OK'})`;
@@ -2383,7 +2415,7 @@ async function verificarYExtraerEntregaCentralOne(coOrderId, headers, poolCards 
             codigosPlanos,
             codigosPorItem,
             missingLineItems: [],
-            deliveredCardsCount: totalDeliveredCount,
+            deliveredCardsCount: Math.max(totalDeliveredCount, codigosPlanos.length),
             totalCardsRequested: totalRequestedCount,
             referenceCode: coOrder.reference_code || coOrderId,
             raw: coOrder
@@ -2438,6 +2470,164 @@ function extraerCodigoCrudoDeTextoFormateado(codeStr) {
     return str.toUpperCase();
 }
 
+// 🔑 LOCALIZADOR AUTOMÁTICO DE UUID EN CENTRAL ONE PARA ÓRDENES EN EJECUTANDO_API QUE SUFRIERON TIMEOUT (kz-ord-... O VACÍAS)
+async function resolverUuidOrdenCentralOneEnEjecucionKZ(ordenDB, headers = null, fallbackIdempKey = '', fallbackBody = null) {
+    if (!ordenDB) return '';
+    if (!headers) headers = obtenerHeadersCentralOne();
+    if (!headers) return '';
+
+    const apiIdActual = String(ordenDB.apiOrderId || '').trim();
+    if (apiIdActual && !apiIdActual.startsWith('kz-ord-') && !apiIdActual.startsWith('VAULT-') && !apiIdActual.startsWith('INTERNAL-') && !apiIdActual.startsWith('MANUAL-') && !apiIdActual.startsWith('API-')) {
+        return apiIdActual;
+    }
+
+    const algoState = ordenDB.algoExecutionState || {};
+    const orderIdUp = String(ordenDB.orderId || '').trim().toUpperCase();
+
+    // 1. Intentar localizar primero en GET /api/v1/orders?limit=40 de Central One (100% lectura segura)
+    try {
+        const [resList, otrasOrdenesConId] = await Promise.all([
+            axios.get(`${CENTRAL_ONE_BASE_URL}/orders?limit=40`, { headers, timeout: 12000 }),
+            Order.find({
+                orderId: { $ne: orderIdUp },
+                apiOrderId: { $nin: ['', null] }
+            }).select('apiOrderId algoExecutionState.processedPartialOrderIds').lean()
+        ]);
+
+        const usadosPorOtrasSet = new Set();
+        (otrasOrdenesConId || []).forEach(o => {
+            const idL = String(o.apiOrderId || '').trim();
+            if (idL && !idL.startsWith('kz-ord-')) usadosPorOtrasSet.add(idL);
+            (o.algoExecutionState?.processedPartialOrderIds || []).forEach(pId => {
+                if (pId) usadosPorOtrasSet.add(String(pId).trim());
+            });
+        });
+
+        const itemsList = resList.data?.orders || resList.data?.items || resList.data?.data || (Array.isArray(resList.data) ? resList.data : []);
+
+        // Pasada 1A: Coincidencia directa por nota o idempotency_key en el listado
+        for (const coOrd of itemsList) {
+            if (!coOrd || !coOrd.id) continue;
+            const nota = String(coOrd.note || coOrd.notes || coOrd.customer_reference || '');
+            const idemp = String(coOrd.idempotency_key || coOrd.idempotencyKey || '');
+            if (nota.toUpperCase().includes(orderIdUp) || idemp.toUpperCase().includes(orderIdUp)) {
+                ordenDB.apiOrderId = String(coOrd.id).trim();
+                await Order.collection.updateOne({ orderId: orderIdUp }, { $set: { apiOrderId: ordenDB.apiOrderId } }).catch(() => {});
+                return ordenDB.apiOrderId;
+            }
+        }
+
+        // Pasada 1B: Inspeccionar detalle GET /orders/:id de pedidos recientes no asignados a ninguna otra orden en MongoDB
+        const refTimeMs = new Date(ordenDB.timerStartedAt || ordenDB.claimedAt || ordenDB.fecha || Date.now()).getTime();
+        const itemsEsperadosMeta = (Array.isArray(algoState.currentBatchItems) && algoState.currentBatchItems.length > 0)
+            ? algoState.currentBatchItems
+            : (Array.isArray(algoState.orderedItemsMeta) ? algoState.orderedItemsMeta : []);
+
+        const candidatosSinAsignar = itemsList.filter(coOrd => {
+            if (!coOrd || !coOrd.id || usadosPorOtrasSet.has(String(coOrd.id).trim())) return false;
+            const st = String(coOrd.status || '').toLowerCase();
+            if (st === 'failed' || st === 'cancelled') return false;
+            if (coOrd.created_at) {
+                const cMs = new Date(coOrd.created_at).getTime();
+                // Ventana amplia alrededor del momento de la orden
+                if (cMs < (new Date(ordenDB.fecha || refTimeMs).getTime() - 10 * 60 * 1000)) return false;
+            }
+            return true;
+        }).slice(0, 10);
+
+        for (const cand of candidatosSinAsignar) {
+            try {
+                const resDet = await axios.get(`${CENTRAL_ONE_BASE_URL}/orders/${encodeURIComponent(cand.id)}`, { headers, timeout: 10000 });
+                const fullCo = resDet.data?.order || resDet.data?.data?.order || resDet.data?.data || resDet.data;
+                if (!fullCo || !fullCo.id) continue;
+
+                const notaFull = String(fullCo.note || fullCo.notes || fullCo.customer_reference || '');
+                const idempFull = String(fullCo.idempotency_key || fullCo.idempotencyKey || '');
+                if (notaFull.toUpperCase().includes(orderIdUp) || idempFull.toUpperCase().includes(orderIdUp)) {
+                    ordenDB.apiOrderId = String(fullCo.id).trim();
+                    await Order.collection.updateOne({ orderId: orderIdUp }, { $set: { apiOrderId: ordenDB.apiOrderId } }).catch(() => {});
+                    return ordenDB.apiOrderId;
+                }
+
+                // Si Central One no devuelve note/idempotency_key en el GET, verificar coincidencia exacta de ítems pedidos + ventana de tiempo cercana a la aprobación
+                const linesCO = Array.isArray(fullCo.items) ? fullCo.items : [];
+                if (itemsEsperadosMeta.length > 0 && linesCO.length === itemsEsperadosMeta.length) {
+                    const todosCoinciden = itemsEsperadosMeta.every(metaIt => {
+                        const reqQty = Math.max(1, Number(metaIt.quantity) || 1);
+                        return linesCO.some(l => {
+                            const lQty = Math.max(1, Number(l.quantity) || 1);
+                            if (lQty !== reqQty) return false;
+                            if (metaIt.centralOneProductId && (l.catalog_item_id === metaIt.centralOneProductId || l.product_id === metaIt.centralOneProductId)) return true;
+                            if (metaIt.sku && l.sku && String(l.sku).toUpperCase() === String(metaIt.sku).toUpperCase()) return true;
+                            return false;
+                        });
+                    });
+
+                    if (todosCoinciden) {
+                        ordenDB.apiOrderId = String(fullCo.id).trim();
+                        await Order.collection.updateOne({ orderId: orderIdUp }, { $set: { apiOrderId: ordenDB.apiOrderId } }).catch(() => {});
+                        return ordenDB.apiOrderId;
+                    }
+                } else if (itemsEsperadosMeta.length === 0 && linesCO.length === 1 && ordenDB.apiProductSku) {
+                    const l0 = linesCO[0];
+                    if (l0.sku && String(l0.sku).toUpperCase() === String(ordenDB.apiProductSku).toUpperCase()) {
+                        ordenDB.apiOrderId = String(fullCo.id).trim();
+                        await Order.collection.updateOne({ orderId: orderIdUp }, { $set: { apiOrderId: ordenDB.apiOrderId } }).catch(() => {});
+                        return ordenDB.apiOrderId;
+                    }
+                }
+            } catch (eDet) {}
+        }
+    } catch (eList) {}
+
+    // 2. Respaldo por Replay de Idempotency-Key si aún no apareció en el listado
+    const pendingIdemp = algoState.pendingReplacementIdempKey ||
+                         fallbackIdempKey ||
+                         (apiIdActual.startsWith('kz-ord-') ? apiIdActual : '');
+    let pendingBody = algoState.pendingReplacementBody || fallbackBody || null;
+
+    if (!pendingBody && pendingIdemp) {
+        const itemsMeta = (Array.isArray(algoState.currentBatchItems) && algoState.currentBatchItems.length > 0)
+            ? algoState.currentBatchItems
+            : (Array.isArray(algoState.orderedItemsMeta) ? algoState.orderedItemsMeta : []);
+        const itemsValidos = itemsMeta.filter(it => it && it.centralOneProductId);
+        if (itemsValidos.length > 0) {
+            const resumenTxt = itemsValidos
+                .map(it => `${it.quantity}x ${it.name} ($${(Number(it.unitClientUSD || 0) * Number(it.quantity || 1)).toFixed(2)})`)
+                .join(' + ');
+            pendingBody = {
+                items: itemsValidos.map(it => ({
+                    catalog_item_id: it.centralOneProductId,
+                    quantity: Math.max(1, Math.round(Number(it.quantity) || 1))
+                })),
+                note: `KemZone #${orderIdUp} (${resumenTxt})`.slice(0, 480)
+            };
+        }
+    }
+
+    if (pendingIdemp && pendingBody) {
+        try {
+            const headersIdemp = obtenerHeadersCentralOne({ 'Idempotency-Key': pendingIdemp });
+            const resRec = await axios.post(`${CENTRAL_ONE_BASE_URL}/orders`, pendingBody, {
+                headers: headersIdemp,
+                timeout: 20000
+            });
+            const recOrder = resRec.data?.order || resRec.data?.data?.order || resRec.data?.data || resRec.data;
+            if (recOrder && recOrder.id) {
+                ordenDB.apiOrderId = String(recOrder.id).trim();
+                algoState.pendingReplacementIdempKey = '';
+                algoState.pendingReplacementBody = null;
+                ordenDB.algoExecutionState = algoState;
+                ordenDB.markModified('algoExecutionState');
+                await ordenDB.save();
+                return ordenDB.apiOrderId;
+            }
+        } catch (eRec) {}
+    }
+
+    return '';
+}
+
 const activeCentralOnePollers = new Map();
 
 function programarSeguimientoOrdenCentralOne(orderIdKZ, coOrderId, fallbackIdempKey = null, fallbackBodyOrder = null, runImmediately = false) {
@@ -2448,11 +2638,11 @@ function programarSeguimientoOrdenCentralOne(orderIdKZ, coOrderId, fallbackIdemp
     }
 
     const inicioMs = Date.now();
-    let currentCoOrderId = coOrderId || '';
+    let currentCoOrderId = (coOrderId && !String(coOrderId).startsWith('kz-ord-')) ? String(coOrderId).trim() : '';
 
     const cicloRevision = async () => {
         if (activeOrderProcessingLocks.has(orderIdKZ)) {
-            activeCentralOnePollers.set(orderIdKZ, setTimeout(cicloRevision, 2000));
+            activeCentralOnePollers.set(orderIdKZ, setTimeout(cicloRevision, 1800));
             return;
         }
         activeOrderProcessingLocks.add(orderIdKZ);
@@ -2475,43 +2665,29 @@ function programarSeguimientoOrdenCentralOne(orderIdKZ, coOrderId, fallbackIdemp
                 return;
             }
 
-            const pendingIdemp = algoState.pendingReplacementIdempKey || fallbackIdempKey || '';
-            const pendingBody = algoState.pendingReplacementBody || fallbackBodyOrder || null;
-
-            if (pendingIdemp && pendingBody && (!currentCoOrderId || (Array.isArray(algoState.processedPartialOrderIds) && algoState.processedPartialOrderIds.includes(currentCoOrderId)))) {
-                try {
-                    const headersIdemp = obtenerHeadersCentralOne({ 'Idempotency-Key': pendingIdemp });
-                    const resRec = await axios.post(`${CENTRAL_ONE_BASE_URL}/orders`, pendingBody, {
-                        headers: headersIdemp,
-                        timeout: 22000
-                    });
-                    if (resRec.data?.order?.id) {
-                        currentCoOrderId = resRec.data.order.id;
-                        ordenDB.apiOrderId = currentCoOrderId;
-                        algoState.pendingReplacementIdempKey = '';
-                        algoState.pendingReplacementBody = null;
-                        ordenDB.algoExecutionState = algoState;
-                        ordenDB.markModified('algoExecutionState');
-                        await ordenDB.save();
-                    }
-                } catch (eRec) {}
+            if (!currentCoOrderId || (Array.isArray(algoState.processedPartialOrderIds) && algoState.processedPartialOrderIds.includes(currentCoOrderId))) {
+                const resueltoId = await resolverUuidOrdenCentralOneEnEjecucionKZ(ordenDB, headers, fallbackIdempKey, fallbackBodyOrder);
+                if (resueltoId) {
+                    currentCoOrderId = resueltoId;
+                }
             }
 
-            if (!currentCoOrderId && ordenDB.apiOrderId && !ordenDB.apiOrderId.startsWith('kz-ord-') && !ordenDB.apiOrderId.startsWith('MANUAL-') && !ordenDB.apiOrderId.startsWith('VAULT-') && !ordenDB.apiOrderId.startsWith('INTERNAL-')) {
-                currentCoOrderId = ordenDB.apiOrderId;
-            }
-
+            // Si aún no se resolvió el UUID (ej. Central One sigue procesando el POST original), reintentar en 4s sin matar el vigilante
             if (!currentCoOrderId) {
-                activeCentralOnePollers.delete(orderIdKZ);
+                if (Date.now() - inicioMs < 30 * 60 * 1000) {
+                    activeCentralOnePollers.set(orderIdKZ, setTimeout(cicloRevision, 4000));
+                } else {
+                    activeCentralOnePollers.delete(orderIdKZ);
+                }
                 return;
             }
 
             const settings = await StoreSettings.findOne({ key: 'main_settings' }).select('arbitrageBaseCards centralOneAlerts');
             const poolCards = settings ? (settings.arbitrageBaseCards || []) : [];
-            const esSteamOrd = String(ordenDB.productSlug || '').toLowerCase().includes('steam') ||
-                               String(algoState?.platformGroup || '').toLowerCase() === 'steam';
+            const platHint = String(algoState?.platformGroup || detectarPlataformaDeTextoCentralOne(`${ordenDB.productSlug || ''} ${ordenDB.productName || ''}`) || '').toLowerCase();
+            const esSteamOrd = String(ordenDB.productSlug || '').toLowerCase().includes('steam') || platHint === 'steam';
 
-            const check = await verificarYExtraerEntregaCentralOne(currentCoOrderId, headers, poolCards, esSteamOrd, 0, algoState);
+            const check = await verificarYExtraerEntregaCentralOne(currentCoOrderId, headers, poolCards, esSteamOrd, Number(ordenDB.baseAmountUSD || 0), algoState, platHint);
 
             if (ordenDB.cancelledByDelayRefund || ordenDB.status === 'RECHAZADO' || ordenDB.status === 'ENTREGADO') {
                 if (check.state === 'COMPLETED' || check.state === 'PARTIAL_REFUNDED') {
@@ -2557,9 +2733,20 @@ function programarSeguimientoOrdenCentralOne(orderIdKZ, coOrderId, fallbackIdemp
 
             // ✅ CASO A: CENTRAL ONE COMPLETÓ LA ORDEN ACTUAL
             if (check.state === 'COMPLETED') {
-                const codigosPrevios = (algoState && Array.isArray(algoState.deliveredCodesList)) ? algoState.deliveredCodesList : [];
-                const vistosRaw = new Set(codigosPrevios.map(extraerCodigoCrudoDeTextoFormateado));
-                const todosLosCodigos = [...codigosPrevios];
+                const codigosPrevios = [
+                    ...((algoState && Array.isArray(algoState.ownStockCodesReserved)) ? algoState.ownStockCodesReserved : []),
+                    ...((algoState && Array.isArray(algoState.deliveredCodesList)) ? algoState.deliveredCodesList : [])
+                ];
+                const vistosRaw = new Set();
+                const todosLosCodigos = [];
+
+                codigosPrevios.forEach(cPrev => {
+                    const rk = extraerCodigoCrudoDeTextoFormateado(cPrev);
+                    if (rk && !vistosRaw.has(rk)) {
+                        vistosRaw.add(rk);
+                        todosLosCodigos.push(cPrev);
+                    }
+                });
 
                 for (const nuevoCod of (check.codigosPlanos || [])) {
                     const rawKey = extraerCodigoCrudoDeTextoFormateado(nuevoCod);
@@ -2584,6 +2771,7 @@ function programarSeguimientoOrdenCentralOne(orderIdKZ, coOrderId, fallbackIdemp
 
                 ordenDB.status = 'ENTREGADO';
                 ordenDB.progressPercent = 100;
+                ordenDB.apiOrderId = currentCoOrderId;
                 ordenDB.deliveredCode = textoFinal;
                 ordenDB.statusMessage = '¡Tu pedido ha sido entregado automáticamente con éxito!';
                 ordenDB.completedAt = new Date();
@@ -2596,6 +2784,8 @@ function programarSeguimientoOrdenCentralOne(orderIdKZ, coOrderId, fallbackIdemp
                     ordenDB.markModified('algoExecutionState');
                 }
                 await ordenDB.save();
+                if (typeof invalidarCacheColaTrabajadorRAM === 'function') invalidarCacheColaTrabajadorRAM();
+                if (typeof _ramOperatorTotalsTs !== 'undefined') _ramOperatorTotalsTs = 0;
                 activeCentralOnePollers.delete(orderIdKZ);
                 return;
             }
@@ -2645,7 +2835,9 @@ function programarSeguimientoOrdenCentralOne(orderIdKZ, coOrderId, fallbackIdemp
                     while (cantRestante > 0 && cPool && Array.isArray(cPool.internalCodeStock) && cPool.internalCodeStock.length > 0) {
                         const codigoPropio = cPool.internalCodeStock.shift();
                         if (codigoPropio) {
-                            const codFormateado = formatearCodigoConEtiquetaSteam(codigoPropio, miss.unitClientUSD, esSteamOrd);
+                            const codFormateado = typeof formatearCodigoConEtiquetaPlataforma === 'function'
+                                ? formatearCodigoConEtiquetaPlataforma(codigoPropio, miss.unitClientUSD, platHint || 'steam', esSteamOrd)
+                                : formatearCodigoConEtiquetaSteam(codigoPropio, miss.unitClientUSD, esSteamOrd);
                             const rawK = extraerCodigoCrudoDeTextoFormateado(codFormateado);
                             if (rawK && !vistosRaw.has(rawK)) {
                                 vistosRaw.add(rawK);
@@ -2681,6 +2873,7 @@ function programarSeguimientoOrdenCentralOne(orderIdKZ, coOrderId, fallbackIdemp
                     ordenDB.algoExecutionState = algoState;
                     ordenDB.markModified('algoExecutionState');
                     await ordenDB.save();
+                    if (typeof invalidarCacheColaTrabajadorRAM === 'function') invalidarCacheColaTrabajadorRAM();
                     activeCentralOnePollers.delete(orderIdKZ);
                     return;
                 }
@@ -2779,10 +2972,10 @@ function programarSeguimientoOrdenCentralOne(orderIdKZ, coOrderId, fallbackIdemp
                     try {
                         const resRetry = await axios.post(`${CENTRAL_ONE_BASE_URL}/orders`, bodyRetry, {
                             headers: headersRetry,
-                            timeout: 28000
+                            timeout: 35000
                         });
 
-                        const newCoOrder = resRetry.data?.order;
+                        const newCoOrder = resRetry.data?.order || resRetry.data?.data?.order || resRetry.data;
                         if (newCoOrder && newCoOrder.id) {
                             ordenDB.apiOrderId = newCoOrder.id;
                             algoState.pendingReplacementIdempKey = '';
@@ -2850,7 +3043,7 @@ function programarSeguimientoOrdenCentralOne(orderIdKZ, coOrderId, fallbackIdemp
         }
     };
 
-    const delayInicial = runImmediately ? 80 : 2200;
+    const delayInicial = runImmediately ? 80 : 2000;
     const firstTimer = setTimeout(cicloRevision, delayInicial);
     activeCentralOnePollers.set(orderIdKZ, firstTimer);
 }
@@ -3279,70 +3472,86 @@ async function ejecutarEntregaPorAPI(orden, productoDB) {
 
 const consultarConEsperaCalienteCO = async (coOrderId, initialStatus, esSteamFlag, fallbackUsdVal, algoStObj) => {
         if (String(initialStatus || '').toLowerCase() === 'completed') {
-            return await verificarYExtraerEntregaCentralOne(coOrderId, headersBase, poolCards, esSteamFlag, fallbackUsdVal, algoStObj);
+            try {
+                return await verificarYExtraerEntregaCentralOne(coOrderId, headersBase, poolCards, esSteamFlag, fallbackUsdVal, algoStObj, platGroupActual);
+            } catch (eInit) {}
         }
-        // Sondeo rápido en caliente (hasta 3.2s) para que el código salga aprobado de una vez en el mismo clic
+        // Sondeo rápido en caliente (hasta 3.2s) protegido con try/catch para que un parpadeo de red jamás aborte una orden ya creada
         const pausasMs = [450, 650, 850, 1100];
         let ultimoCheck = null;
         for (let p = 0; p < pausasMs.length; p++) {
             await new Promise(r => setTimeout(r, pausasMs[p]));
-            ultimoCheck = await verificarYExtraerEntregaCentralOne(coOrderId, headersBase, poolCards, esSteamFlag, fallbackUsdVal, algoStObj);
-            if (ultimoCheck && ultimoCheck.state !== 'PROCESSING') {
-                return ultimoCheck;
-            }
+            try {
+                ultimoCheck = await verificarYExtraerEntregaCentralOne(coOrderId, headersBase, poolCards, esSteamFlag, fallbackUsdVal, algoStObj, platGroupActual);
+                if (ultimoCheck && ultimoCheck.state !== 'PROCESSING') {
+                    return ultimoCheck;
+                }
+            } catch (ePollHot) {}
         }
         return ultimoCheck || { state: 'PROCESSING', deliveredCardsCount: 0 };
     };
 
-    // 🔒 Si la orden ya tiene un apiOrderId de Central One asignado, verificarla de inmediato sin crear otra orden nueva
-    if (headersBase && orden.apiOrderId && !orden.apiOrderId.startsWith('VAULT-') && !orden.apiOrderId.startsWith('INTERNAL-') && !orden.apiOrderId.startsWith('API-')) {
-        if (orden.apiOrderId.startsWith('kz-ord-')) {
-            programarSeguimientoOrdenCentralOne(orden.orderId, null, orden.apiOrderId, orden.algoExecutionState?.pendingReplacementBody || null, true);
-            return {
-                success: true,
-                isProcessingAsync: true,
-                deliveredCode: '',
-                apiOrderId: orden.apiOrderId,
-                raw: { recoveringIdempOrder: true }
-            };
+    // 🔒 Si la orden ya tiene un apiOrderId de Central One asignado (o una llave kz-ord-...), verificarla o recuperar su UUID de inmediato sin duplicar pedido
+    if (headersBase && orden.apiOrderId && !orden.apiOrderId.startsWith('VAULT-') && !orden.apiOrderId.startsWith('INTERNAL-') && !orden.apiOrderId.startsWith('API-') && !orden.apiOrderId.startsWith('MANUAL-')) {
+        let idCoResolver = orden.apiOrderId;
+        if (idCoResolver.startsWith('kz-ord-')) {
+            const uuidRes = await resolverUuidOrdenCentralOneEnEjecucionKZ(orden, headersBase, idCoResolver, orden.algoExecutionState?.pendingReplacementBody || null);
+            if (uuidRes) {
+                idCoResolver = uuidRes;
+                orden.apiOrderId = uuidRes;
+            } else {
+                programarSeguimientoOrdenCentralOne(orden.orderId, null, orden.apiOrderId, orden.algoExecutionState?.pendingReplacementBody || null, true);
+                return {
+                    success: true,
+                    isProcessingAsync: true,
+                    deliveredCode: '',
+                    apiOrderId: orden.apiOrderId,
+                    raw: { recoveringIdempOrder: true }
+                };
+            }
         }
         try {
-            const checkPrev = await verificarYExtraerEntregaCentralOne(orden.apiOrderId, headersBase, poolCards, esSteamOrder, 0, orden.algoExecutionState);
+            const checkPrev = await verificarYExtraerEntregaCentralOne(idCoResolver, headersBase, poolCards, esSteamOrder, Number(pkg?.targetClientUSD || orden.baseAmountUSD || 0), orden.algoExecutionState, platGroupActual);
             if (checkPrev.state === 'COMPLETED') {
                 return {
                     success: true,
                     deliveredCode: checkPrev.deliveredCode,
-                    apiOrderId: orden.apiOrderId,
+                    apiOrderId: idCoResolver,
                     raw: checkPrev.raw
                 };
             }
-            programarSeguimientoOrdenCentralOne(orden.orderId, orden.apiOrderId, null, null, true);
+            programarSeguimientoOrdenCentralOne(orden.orderId, idCoResolver, null, null, true);
             return {
                 success: true,
                 isProcessingAsync: true,
                 deliveredCode: '',
-                apiOrderId: orden.apiOrderId,
+                apiOrderId: idCoResolver,
                 raw: checkPrev.raw
             };
         } catch (ePrev) {
-            programarSeguimientoOrdenCentralOne(orden.orderId, orden.apiOrderId, null, null, true);
+            programarSeguimientoOrdenCentralOne(orden.orderId, idCoResolver, null, null, true);
             return {
                 success: true,
                 isProcessingAsync: true,
                 deliveredCode: '',
-                apiOrderId: orden.apiOrderId,
+                apiOrderId: idCoResolver,
                 raw: { asyncCheckPending: true }
             };
         }
     }
 
-const usaAlgoritmo = (pkg && pkg.useSmartAlgorithm === false)
+    const usaAlgoritmo = (pkg && pkg.useSmartAlgorithm === false)
         ? false
         : Boolean((productoDB && productoDB.isSmartCodeProduct) || (pkg && pkg.useSmartAlgorithm));
 
+    const metaTargetAlgoritmoUSD = Number(pkg?.targetClientUSD) > 0
+        ? Number(pkg.targetClientUSD)
+        : extraerMetaUsdDeNombrePaqueteServer(pkg);
+
     // 🧠 CASO A: PRODUCTO CON ALGORITMO INTELIGENTE DE CÓDIGOS (STEAM, PLAYSTATION, NINTENDO, ETC.)
-    if (usaAlgoritmo && pkg && Number(pkg.targetClientUSD) > 0) {
-        const platGroup = (productoDB && productoDB.smartPlatformGroup) || 'steam';
+    if (usaAlgoritmo && pkg && metaTargetAlgoritmoUSD > 0) {
+        pkg.targetClientUSD = metaTargetAlgoritmoUSD;
+        const platGroup = (productoDB && productoDB.smartPlatformGroup) || platGroupActual || 'steam';
         const esSteamPool = String(platGroup).toLowerCase() === 'steam' || esSteamOrder;
         const excluidosFallidos = [];
         const juegosSeparados = extraerJuegosIndividualesDeOrdenSteam(orden);
@@ -3355,7 +3564,7 @@ const usaAlgoritmo = (pkg && pkg.useSmartAlgorithm === false)
         const codigosDesdeStockInterno = Array.isArray(prevAlgoState.ownStockCodesReserved)
             ? [...prevAlgoState.ownStockCodesReserved]
             : (Array.isArray(prevAlgoState.deliveredCodesList) ? [...prevAlgoState.deliveredCodesList] : []);
-        const registrosParaRollback = []; // Guarda { cardId, rawCode } por si Central One falla en todos los intentos
+        const registrosParaRollback = [];
 
         try {
             for (let intento = 1; intento <= 2; intento++) {
@@ -3375,7 +3584,6 @@ const usaAlgoritmo = (pkg && pkg.useSmartAlgorithm === false)
                       );
 
                 if (!combo.hasSolution) {
-                    // Si ya habíamos sacado códigos del Stock Propio en este clic y no hay solución en Central One, devolverlos intactos a su tarjeta
                     if (registrosParaRollback.length > 0 && settings) {
                         registrosParaRollback.forEach(({ cardId, rawCode }) => {
                             const cRestore = poolCards.find(c => c.cardId === cardId);
@@ -3405,7 +3613,6 @@ const usaAlgoritmo = (pkg && pkg.useSmartAlgorithm === false)
                 const itemsParaPedirCentralOne = [];
                 let usoStockInterno = false;
 
-                // Contar cuántos códigos de cada monto ya tenemos reservados en codigosDesdeStockInterno
                 let restantesYaReservados = codigosDesdeStockInterno.length;
 
                 for (const it of combo.items) {
@@ -3416,7 +3623,6 @@ const usaAlgoritmo = (pkg && pkg.useSmartAlgorithm === false)
                         (it.sku && String(c.centralOneSku || '').trim().toUpperCase() === String(it.sku).trim().toUpperCase())
                     );
 
-                    // Si en el intento 1 ya habíamos tomado un código de Stock Propio para esta orden, descontarlo de lo que falta pedir
                     while (cantFaltante > 0 && restantesYaReservados > 0 && registrosParaRollback.some(r => r.cardId === (cPool && cPool.cardId))) {
                         cantFaltante--;
                         restantesYaReservados--;
@@ -3465,6 +3671,15 @@ const usaAlgoritmo = (pkg && pkg.useSmartAlgorithm === false)
                     }
                 });
 
+                const idempKey = `kz-ord-${orden.orderId}-algo-v${intento}`.replace(/[^A-Za-z0-9_-]/g, '');
+                const bodyOrder = {
+                    items: itemsParaPedirCentralOne.map(it => ({
+                        catalog_item_id: it.centralOneProductId,
+                        quantity: it.quantity
+                    })),
+                    note: `KemZone #${orden.orderId} (${combo.summaryText})`.slice(0, 480)
+                };
+
                 orden.algoExecutionState = {
                     isAlgorithmOrder: true,
                     platformGroup: platGroup,
@@ -3479,16 +3694,14 @@ const usaAlgoritmo = (pkg && pkg.useSmartAlgorithm === false)
                     deliveredCodesList: [...codigosDesdeStockInterno],
                     failedCardIds: [...excluidosFallidos],
                     processedPartialOrderIds: [],
-                    pendingReplacementIdempKey: '',
-                    pendingReplacementBody: null,
+                    pendingReplacementIdempKey: idempKey,
+                    pendingReplacementBody: bodyOrder,
                     totalCardsExpected: combo.totalCards,
                     deliveredCardsCount: codigosDesdeStockInterno.length,
                     retryAttempt: 0
                 };
                 orden.markModified('algoExecutionState');
 
-                // 🔒 GUARDAR EN MONGODB LOS CÓDIGOS DEL STOCK PROPIO ANTES DE LLAMAR A CENTRAL ONE
-                // Así jamás podrán perderse aunque llegue un Webhook o consulta en vivo 100ms después
                 await Order.collection.updateOne(
                     { orderId: orden.orderId },
                     { $set: { algoExecutionState: orden.algoExecutionState } }
@@ -3504,7 +3717,6 @@ const usaAlgoritmo = (pkg && pkg.useSmartAlgorithm === false)
                 }
 
                 if (!headersBase) {
-                    // Rollback si no hay API configurada
                     if (registrosParaRollback.length > 0 && settings) {
                         registrosParaRollback.forEach(({ cardId, rawCode }) => {
                             const cRestore = poolCards.find(c => c.cardId === cardId);
@@ -3536,35 +3748,28 @@ const usaAlgoritmo = (pkg && pkg.useSmartAlgorithm === false)
                     };
                 }
 
-                const idempKey = `kz-ord-${orden.orderId}-algo-v${intento}`.replace(/[^A-Za-z0-9_-]/g, '');
                 const headersOrder = obtenerHeadersCentralOne({ 'Idempotency-Key': idempKey });
-                const bodyOrder = {
-                    items: itemsParaPedirCentralOne.map(it => ({
-                        catalog_item_id: it.centralOneProductId,
-                        quantity: it.quantity
-                    })),
-                    note: `KemZone #${orden.orderId} (${combo.summaryText})`.slice(0, 480)
-                };
 
                 try {
                     const resCreate = await axios.post(`${CENTRAL_ONE_BASE_URL}/orders`, bodyOrder, {
                         headers: headersOrder,
-                        timeout: 22000
+                        timeout: 45000
                     });
 
-                    const createdOrder = resCreate.data?.order;
+                    const createdOrder = resCreate.data?.order || resCreate.data?.data?.order || resCreate.data?.data || resCreate.data;
                     if (!createdOrder || !createdOrder.id) {
                         return { success: false, errorMsg: 'Respuesta inválida al crear orden en Central One.' };
                     }
 
-                    // Guardar el apiOrderId junto con ownStockCodesReserved en MongoDB de inmediato
                     orden.apiOrderId = createdOrder.id;
+                    orden.algoExecutionState.pendingReplacementIdempKey = '';
+                    orden.algoExecutionState.pendingReplacementBody = null;
+                    orden.markModified('algoExecutionState');
                     await Order.collection.updateOne(
                         { orderId: orden.orderId },
                         { $set: { apiOrderId: createdOrder.id, algoExecutionState: orden.algoExecutionState } }
                     ).catch(() => {});
 
-                    // ⚡ Sondeo en caliente para entregar en el mismo clic de aprobación
                     const check = await consultarConEsperaCalienteCO(createdOrder.id, createdOrder.status, esSteamPool, 0, orden.algoExecutionState);
 
                     if (check.state === 'COMPLETED') {
@@ -3612,9 +3817,9 @@ const usaAlgoritmo = (pkg && pkg.useSmartAlgorithm === false)
                         orden.markModified('algoExecutionState');
                         await Order.collection.updateOne(
                             { orderId: orden.orderId },
-                            { $set: { algoExecutionState: orden.algoExecutionState } }
+                            { $set: { apiOrderId: idempKey, algoExecutionState: orden.algoExecutionState } }
                         ).catch(() => {});
-                        programarSeguimientoOrdenCentralOne(orden.orderId, null, idempKey, bodyOrder, false);
+                        programarSeguimientoOrdenCentralOne(orden.orderId, null, idempKey, bodyOrder, true);
                         return {
                             success: true,
                             isProcessingAsync: true,
@@ -3637,7 +3842,6 @@ const usaAlgoritmo = (pkg && pkg.useSmartAlgorithm === false)
                         continue;
                     }
 
-                    // Si falló definitivamente Central One, devolver los códigos reservados de vuelta a tu Stock Propio para que no se pierdan
                     if (registrosParaRollback.length > 0 && settings) {
                         registrosParaRollback.forEach(({ cardId, rawCode }) => {
                             const cRestore = poolCards.find(c => c.cardId === cardId);
@@ -3672,7 +3876,7 @@ const usaAlgoritmo = (pkg && pkg.useSmartAlgorithm === false)
         }
     }
 
-    // ⚡ CASO B: RECARGA POR ID O CÓDIGO DIRECTO VINCULADO A CENTRAL ONE
+    // ⚡ CASO B: RECARGA POR ID O CÓDIGO DIRECTO (MODO ÚNICO / SKU FIJO) VINCULADO A CENTRAL ONE
     if (headersBase || poolCards.length > 0) {
         let coProductId = (pkg && pkg.centralOneProductId) || '';
         let coCatItem = null;
@@ -3756,9 +3960,23 @@ const usaAlgoritmo = (pkg && pkg.useSmartAlgorithm === false)
                     items: [itemPayload],
                     note: `KemZone #${orden.orderId} - ${orden.productName}`.slice(0, 480)
                 };
+
+                orden.algoExecutionState = {
+                    ...(orden.algoExecutionState || {}),
+                    isAlgorithmOrder: false,
+                    platformGroup: platGroupActual,
+                    pendingReplacementIdempKey: idempKey,
+                    pendingReplacementBody: bodyDirect
+                };
+                orden.markModified('algoExecutionState');
+                await Order.collection.updateOne(
+                    { orderId: orden.orderId },
+                    { $set: { algoExecutionState: orden.algoExecutionState } }
+                ).catch(() => {});
+
                 const resCreate = await axios.post(`${CENTRAL_ONE_BASE_URL}/orders`, bodyDirect, {
                     headers: headersOrder,
-                    timeout: 22000
+                    timeout: 45000
                 });
                 return { resCreate, idempKey, bodyDirect };
             };
@@ -3777,22 +3995,37 @@ const usaAlgoritmo = (pkg && pkg.useSmartAlgorithm === false)
                 }
 
                 let { resCreate, idempKey, bodyDirect } = intentoRes;
-                let createdOrder = resCreate.data?.order;
+                let createdOrder = resCreate.data?.order || resCreate.data?.data?.order || resCreate.data?.data || resCreate.data;
                 if (!createdOrder || !createdOrder.id) {
                     return { success: false, errorMsg: 'Central One no devolvió ID de pedido.' };
                 }
 
-                // ⚡ Sondeo en caliente también para productos directos
-                let check = await consultarConEsperaCalienteCO(createdOrder.id, createdOrder.status, esSteamOrder, Number(pkg?.targetClientUSD || 0), null);
+                // Guardar el UUID real en MongoDB inmediatamente antes del sondeo en caliente
+                orden.apiOrderId = createdOrder.id;
+                if (orden.algoExecutionState) {
+                    orden.algoExecutionState.pendingReplacementIdempKey = '';
+                    orden.algoExecutionState.pendingReplacementBody = null;
+                    orden.markModified('algoExecutionState');
+                }
+                await Order.collection.updateOne(
+                    { orderId: orden.orderId },
+                    { $set: { apiOrderId: createdOrder.id, algoExecutionState: orden.algoExecutionState } }
+                ).catch(() => {});
+
+                const montoDirectoFallback = Number(pkg?.targetClientUSD || extraerMetaUsdDeNombrePaqueteServer(pkg) || orden.baseAmountUSD || 0);
+                let check = await consultarConEsperaCalienteCO(createdOrder.id, createdOrder.status, esSteamOrder, montoDirectoFallback, null);
 
                 if (check.state === 'FAILED' && fallbackTargetPayload && /target|server|region|zone|invalid|player/i.test(`${check.failureCode || ''} ${check.errorMsg || ''}`)) {
                     try {
                         const retryFb = await enviarOrdenDirectaCO(fallbackTargetPayload, 'v2');
-                        if (retryFb.resCreate.data?.order?.id) {
-                            createdOrder = retryFb.resCreate.data.order;
+                        const retryOrd = retryFb.resCreate.data?.order || retryFb.resCreate.data?.data?.order || retryFb.resCreate.data;
+                        if (retryOrd?.id) {
+                            createdOrder = retryOrd;
                             idempKey = retryFb.idempKey;
                             bodyDirect = retryFb.bodyDirect;
-                            check = await consultarConEsperaCalienteCO(createdOrder.id, createdOrder.status, esSteamOrder, Number(pkg?.targetClientUSD || 0), null);
+                            orden.apiOrderId = createdOrder.id;
+                            await Order.collection.updateOne({ orderId: orden.orderId }, { $set: { apiOrderId: createdOrder.id } }).catch(() => {});
+                            check = await consultarConEsperaCalienteCO(createdOrder.id, createdOrder.status, esSteamOrder, montoDirectoFallback, null);
                         }
                     } catch (eRetryFb) {}
                 }
@@ -3833,7 +4066,11 @@ const usaAlgoritmo = (pkg && pkg.useSmartAlgorithm === false)
                 };
                 const esTimeoutDir = errDirect.code === 'ECONNABORTED' || String(errDirect.message || '').toLowerCase().includes('timeout');
                 if (esTimeoutDir) {
-                    programarSeguimientoOrdenCentralOne(orden.orderId, null, idempFallback, bodyFallback, false);
+                    await Order.collection.updateOne(
+                        { orderId: orden.orderId },
+                        { $set: { apiOrderId: idempFallback } }
+                    ).catch(() => {});
+                    programarSeguimientoOrdenCentralOne(orden.orderId, null, idempFallback, bodyFallback, true);
                     return {
                         success: true,
                         isProcessingAsync: true,
@@ -6560,12 +6797,33 @@ app.post('/api/orders/create', orderLimiter, verificarTokenOpcional, async (req,
 // 📡 3. CONSULTA EN VIVO DE LA BARRA DE PROGRESO + AUTO-FUSIÓN BLINDADA DE STOCK PROPIO Y CENTRAL ONE
 const _lastLiveStatusCoCheckMap = new Map();
 
-// 🛡️ Auto-Curador Global en Order.prototype.save: Garantiza que ningún código reservado de Stock Propio (ownStockCodesReserved) pueda quedar fuera de deliveredCode al pasar a ENTREGADO
+// 🛡️ Auto-Curador Global en Order.prototype.save: Protege códigos de Stock Propio e impide que un proceso tardío pise una orden ya ENTREGADA
 if (!Order.prototype._kzOwnStockMergeHooked) {
     Order.prototype._kzOwnStockMergeHooked = true;
     const _prevSaveMerge = Order.prototype.save;
     Order.prototype.save = async function(...args) {
         try {
+            // Si una petición en curso intenta guardar EJECUTANDO_API pero un Webhook o Vigilante ya había entregado la orden en BD, conservar ENTREGADO
+            if (!this.isNew && this.orderId && (this.status === 'EJECUTANDO_API' || !this.apiOrderId || String(this.apiOrderId).startsWith('kz-ord-'))) {
+                const docEnBD = await Order.collection.findOne(
+                    { orderId: this.orderId },
+                    { projection: { status: 1, deliveredCode: 1, apiOrderId: 1, completedAt: 1 } }
+                );
+                if (docEnBD) {
+                    const idBD = String(docEnBD.apiOrderId || '').trim();
+                    if (idBD && !idBD.startsWith('kz-ord-') && (!this.apiOrderId || String(this.apiOrderId).startsWith('kz-ord-'))) {
+                        this.apiOrderId = idBD;
+                    }
+                    if (docEnBD.status === 'ENTREGADO' && docEnBD.deliveredCode && this.status === 'EJECUTANDO_API') {
+                        this.status = 'ENTREGADO';
+                        this.progressPercent = 100;
+                        this.deliveredCode = docEnBD.deliveredCode;
+                        this.completedAt = docEnBD.completedAt || new Date();
+                        this.statusMessage = '¡Tu pedido ha sido entregado automáticamente con éxito!';
+                    }
+                }
+            }
+
             const algoSt = this.algoExecutionState;
             if (algoSt && Array.isArray(algoSt.ownStockCodesReserved) && algoSt.ownStockCodesReserved.length > 0) {
                 const reservados = algoSt.ownStockCodesReserved.filter(Boolean);
@@ -6613,103 +6871,193 @@ if (!Order.prototype._kzOwnStockMergeHooked) {
     };
 }
 
+// 🔄 RESCATADOR Y SINCRONIZADOR DIRECTO DE ÓRDENES EN "EJECUTANDO_API" (CON O SIN UUID)
+async function sincronizarYRescatarOrdenEnEjecucionKZ(orderIdOrDoc, forzarConsultaManual = false) {
+    const headersCO = obtenerHeadersCentralOne();
+    if (!headersCO) return null;
+
+    const idLimpio = typeof orderIdOrDoc === 'string'
+        ? orderIdOrDoc.trim().toUpperCase()
+        : String(orderIdOrDoc?.orderId || '').trim().toUpperCase();
+    if (!idLimpio) return null;
+
+    if (!forzarConsultaManual) {
+        if (activeOrderProcessingLocks.has(idLimpio)) return null;
+        if (typeof activeWorkerApprovalLocks !== 'undefined' && activeWorkerApprovalLocks.has(idLimpio)) return null;
+    }
+
+    const ordenDB = await Order.findOne({ orderId: idLimpio });
+    if (!ordenDB || ordenDB.status !== 'EJECUTANDO_API') return ordenDB;
+
+    const algoSt = ordenDB.algoExecutionState || null;
+    const codigosYaGuardados = [
+        ...((algoSt && Array.isArray(algoSt.ownStockCodesReserved)) ? algoSt.ownStockCodesReserved : []),
+        ...((algoSt && Array.isArray(algoSt.deliveredCodesList)) ? algoSt.deliveredCodesList : [])
+    ];
+
+    // Si ya tenía todos los códigos completos en memoria/BD, cerrarla como ENTREGADO de inmediato
+    if (ordenDB.deliveredCode || (algoSt && Number(algoSt.totalCardsExpected) > 0 && codigosYaGuardados.length >= Number(algoSt.totalCardsExpected))) {
+        ordenDB.status = 'ENTREGADO';
+        ordenDB.progressPercent = 100;
+        if (!ordenDB.deliveredCode && codigosYaGuardados.length > 0) {
+            ordenDB.deliveredCode = Array.from(new Set(codigosYaGuardados)).join('  |  ');
+        }
+        ordenDB.statusMessage = '¡Tu pedido ha sido entregado automáticamente con éxito!';
+        ordenDB.completedAt = ordenDB.completedAt || new Date();
+        await ordenDB.save();
+        if (typeof invalidarCacheColaTrabajadorRAM === 'function') invalidarCacheColaTrabajadorRAM();
+        if (typeof _ramOperatorTotalsTs !== 'undefined') _ramOperatorTotalsTs = 0;
+        return ordenDB;
+    }
+
+    // 1. Resolver el UUID real de Central One (incluso si apiOrderId quedó vacío o con llave kz-ord-... tras un timeout)
+    let coOrderId = String(ordenDB.apiOrderId || '').trim();
+    if (!coOrderId || coOrderId.startsWith('kz-ord-')) {
+        coOrderId = await resolverUuidOrdenCentralOneEnEjecucionKZ(ordenDB, headersCO);
+    }
+
+    // Si después de buscar en Central One NO existe ningún pedido para esta orden:
+    if (!coOrderId) {
+        const edadSegundos = (Date.now() - new Date(ordenDB.timerStartedAt || ordenDB.updatedAt || ordenDB.fecha || Date.now()).getTime()) / 1000;
+        // Si el operador presionó "Consultar Estado en Central One" (o ya pasaron >120s) y el pedido jamás llegó a Central One, devolverla a APARTADA (EN_PROCESO) para desbloquear el botón de aprobar
+        if ((forzarConsultaManual && edadSegundos > 45) || edadSegundos > 180) {
+            ordenDB.status = 'EN_PROCESO';
+            ordenDB.progressPercent = 50;
+            ordenDB.apiOrderId = '';
+            ordenDB.statusMessage = 'Listo para procesar entrega.';
+            await ordenDB.save();
+            if (typeof invalidarCacheColaTrabajadorRAM === 'function') invalidarCacheColaTrabajadorRAM();
+        }
+        return ordenDB;
+    }
+
+    if (coOrderId.startsWith('VAULT-') || coOrderId.startsWith('INTERNAL-') || coOrderId.startsWith('API-') || coOrderId.startsWith('MANUAL-')) {
+        return ordenDB;
+    }
+
+    // 2. Consultar el estado y extraer los códigos en Central One con el UUID real
+    try {
+        const settingsDoc = await StoreSettings.findOne({ key: 'main_settings' }).select('arbitrageBaseCards').lean();
+        const poolCards = settingsDoc ? (settingsDoc.arbitrageBaseCards || []) : [];
+        const platHint = String(algoSt?.platformGroup || detectarPlataformaDeTextoCentralOne(`${ordenDB.productSlug || ''} ${ordenDB.productName || ''}`) || '').toLowerCase();
+        const esSteamOrd = String(ordenDB.productSlug || '').toLowerCase().includes('steam') || platHint === 'steam';
+
+        const check = await verificarYExtraerEntregaCentralOne(coOrderId, headersCO, poolCards, esSteamOrd, Number(ordenDB.baseAmountUSD || 0), algoSt, platHint);
+
+        if (check.state === 'COMPLETED') {
+            const vistosRaw = new Set();
+            const todosLosCodigos = [];
+
+            codigosYaGuardados.forEach(cPrev => {
+                const rk = extraerCodigoCrudoDeTextoFormateado(cPrev);
+                if (rk && !vistosRaw.has(rk)) {
+                    vistosRaw.add(rk);
+                    todosLosCodigos.push(cPrev);
+                }
+            });
+
+            for (const nuevoCod of (check.codigosPlanos || [])) {
+                const rk = extraerCodigoCrudoDeTextoFormateado(nuevoCod);
+                if (rk && !vistosRaw.has(rk)) {
+                    vistosRaw.add(rk);
+                    todosLosCodigos.push(nuevoCod);
+                }
+            }
+
+            const maxCards = (algoSt && Number(algoSt.totalCardsExpected) > 0) ? Number(algoSt.totalCardsExpected) : todosLosCodigos.length;
+            const codigosCliente = todosLosCodigos.slice(0, maxCards);
+            const codigosExcedentes = todosLosCodigos.slice(maxCards);
+
+            if (codigosExcedentes.length > 0) {
+                const crudosExc = codigosExcedentes.map(c => c.includes('➔') ? c.split('➔').slice(1).join('➔').trim() : c);
+                await guardarCodigosRecuperadosEnStockInterno(ordenDB, [], crudosExc);
+            }
+
+            const textoFinal = codigosCliente.length > 0 ? codigosCliente.join('  |  ') : check.deliveredCode;
+
+            ordenDB.status = 'ENTREGADO';
+            ordenDB.progressPercent = 100;
+            ordenDB.apiOrderId = coOrderId;
+            ordenDB.deliveredCode = textoFinal;
+            ordenDB.statusMessage = '¡Tu pedido ha sido entregado automáticamente con éxito!';
+            ordenDB.completedAt = new Date();
+            if (algoSt) {
+                algoSt.deliveredCodesList = codigosCliente;
+                algoSt.deliveredCardsCount = codigosCliente.length;
+                algoSt.pendingReplacementIdempKey = '';
+                algoSt.pendingReplacementBody = null;
+                ordenDB.algoExecutionState = algoSt;
+                ordenDB.markModified('algoExecutionState');
+            }
+            await ordenDB.save();
+
+            if (activeCentralOnePollers.has(idLimpio)) {
+                clearTimeout(activeCentralOnePollers.get(idLimpio));
+                activeCentralOnePollers.delete(idLimpio);
+            }
+            if (typeof invalidarCacheColaTrabajadorRAM === 'function') invalidarCacheColaTrabajadorRAM();
+            if (typeof _ramOperatorTotalsTs !== 'undefined') _ramOperatorTotalsTs = 0;
+            return ordenDB;
+        } else if (check.state === 'PARTIAL_REFUNDED' || check.state === 'FAILED') {
+            programarSeguimientoOrdenCentralOne(idLimpio, coOrderId, null, null, true);
+        } else if (check.state === 'PROCESSING' && !activeCentralOnePollers.has(idLimpio)) {
+            programarSeguimientoOrdenCentralOne(idLimpio, coOrderId, null, null, false);
+        }
+    } catch (eLive) {}
+
+    return ordenDB;
+}
+
+// 🛡️ RADAR AUTOMÁTICO DE SERVIDOR CADA 5 SEGUNDOS PARA LIBERAR CUALQUIER ORDEN EN "EJECUTANDO_API"
+let _watchdogEjecutandoInFlight = false;
+async function barridoAutomaticoOrdenesEnEjecucionKZ() {
+    if (_watchdogEjecutandoInFlight) return;
+    _watchdogEjecutandoInFlight = true;
+    try {
+        const pendientesExec = await Order.find({ status: 'EJECUTANDO_API' }).select('orderId').limit(12).lean();
+        for (const item of pendientesExec) {
+            if (item && item.orderId) {
+                await sincronizarYRescatarOrdenEnEjecucionKZ(item.orderId, false);
+            }
+        }
+    } catch (e) {
+    } finally {
+        _watchdogEjecutandoInFlight = false;
+    }
+}
+
+setTimeout(() => {
+    if (process.env.CENTRAL_ONE_API_KEY) {
+        barridoAutomaticoOrdenesEnEjecucionKZ().catch(() => {});
+    }
+}, 3500);
+
+setInterval(() => {
+    if (process.env.CENTRAL_ONE_API_KEY) {
+        barridoAutomaticoOrdenesEnEjecucionKZ().catch(() => {});
+    }
+}, 5000);
+
 app.get('/api/orders/live-status/:orderId', async (req, res) => {
     res.set('Cache-Control', 'no-store, no-cache, must-revalidate, proxy-revalidate');
     res.set('Pragma', 'no-cache');
     res.set('Expires', '0');
     try {
         const idLimpio = req.params.orderId.trim().toUpperCase();
-        const orden = await Order.findOne({ orderId: idLimpio }).select('-internalAccountLogin.accountPass -costUSD').lean();
+        const forzarManual = req.query.forceSync === '1';
+        let orden = await Order.findOne({ orderId: idLimpio }).select('-internalAccountLogin.accountPass -costUSD').lean();
         if (!orden) return res.status(404).json({ error: 'Orden no encontrada.' });
 
-        // ⚡ Si la orden está en EJECUTANDO_API y no está bloqueada en medio de una creación, verifica en vivo contra Central One
-        if (
-            orden.status === 'EJECUTANDO_API' &&
-            orden.apiOrderId &&
-            !orden.apiOrderId.startsWith('VAULT-') &&
-            !orden.apiOrderId.startsWith('INTERNAL-') &&
-            !orden.apiOrderId.startsWith('API-') &&
-            !orden.apiOrderId.startsWith('kz-ord-') &&
-            !activeOrderProcessingLocks.has(idLimpio) &&
-            !(typeof activeWorkerApprovalLocks !== 'undefined' && activeWorkerApprovalLocks.has(idLimpio))
-        ) {
+        if (orden.status === 'EJECUTANDO_API') {
             const lastCheck = _lastLiveStatusCoCheckMap.get(idLimpio) || 0;
-            if (Date.now() - lastCheck > 2000) {
+            if (forzarManual || (Date.now() - lastCheck > 1800)) {
                 _lastLiveStatusCoCheckMap.set(idLimpio, Date.now());
-                const headersCO = obtenerHeadersCentralOne();
-                if (headersCO) {
-                    try {
-                        const settingsDoc = await StoreSettings.findOne({ key: 'main_settings' }).select('arbitrageBaseCards').lean();
-                        const poolCards = settingsDoc ? (settingsDoc.arbitrageBaseCards || []) : [];
-                        const algoSt = orden.algoExecutionState || null;
-                        const esSteamOrd = String(orden.productSlug || '').toLowerCase().includes('steam') || String(algoSt?.platformGroup || '').toLowerCase() === 'steam';
-                        const check = await verificarYExtraerEntregaCentralOne(orden.apiOrderId, headersCO, poolCards, esSteamOrd, 0, algoSt);
-
-                        if (check.state === 'COMPLETED') {
-                            // Unir SIEMPRE los códigos reservados de Stock Propio + los entregados previamente + los nuevos de Central One
-                            const codigosPrevios = [
-                                ...((algoSt && Array.isArray(algoSt.ownStockCodesReserved)) ? algoSt.ownStockCodesReserved : []),
-                                ...((algoSt && Array.isArray(algoSt.deliveredCodesList)) ? algoSt.deliveredCodesList : [])
-                            ];
-                            const vistosRaw = new Set();
-                            const todosLosCodigos = [];
-
-                            codigosPrevios.forEach(cPrev => {
-                                const rk = extraerCodigoCrudoDeTextoFormateado(cPrev);
-                                if (rk && !vistosRaw.has(rk)) {
-                                    vistosRaw.add(rk);
-                                    todosLosCodigos.push(cPrev);
-                                }
-                            });
-
-                            for (const nuevoCod of (check.codigosPlanos || [])) {
-                                const rk = extraerCodigoCrudoDeTextoFormateado(nuevoCod);
-                                if (rk && !vistosRaw.has(rk)) {
-                                    vistosRaw.add(rk);
-                                    todosLosCodigos.push(nuevoCod);
-                                }
-                            }
-
-                            const maxCards = (algoSt && Number(algoSt.totalCardsExpected) > 0) ? Number(algoSt.totalCardsExpected) : todosLosCodigos.length;
-                            const codigosCliente = todosLosCodigos.slice(0, maxCards);
-                            const textoFinal = codigosCliente.length > 0 ? codigosCliente.join('  |  ') : check.deliveredCode;
-
-                            const nuevoAlgoSt = algoSt ? {
-                                ...algoSt,
-                                deliveredCodesList: codigosCliente,
-                                deliveredCardsCount: codigosCliente.length
-                            } : null;
-
-                            const ordenActualizada = await Order.findOneAndUpdate(
-                                { orderId: idLimpio },
-                                {
-                                    $set: {
-                                        status: 'ENTREGADO',
-                                        progressPercent: 100,
-                                        deliveredCode: textoFinal,
-                                        statusMessage: '¡Tu pedido ha sido entregado automáticamente con éxito!',
-                                        completedAt: new Date(),
-                                        ...(nuevoAlgoSt ? { algoExecutionState: nuevoAlgoSt } : {})
-                                    }
-                                },
-                                { new: true }
-                            ).select('-internalAccountLogin.accountPass -costUSD').lean();
-
-                            if (activeCentralOnePollers.has(idLimpio)) {
-                                clearTimeout(activeCentralOnePollers.get(idLimpio));
-                                activeCentralOnePollers.delete(idLimpio);
-                            }
-                            if (typeof invalidarCacheColaTrabajadorRAM === 'function') {
-                                invalidarCacheColaTrabajadorRAM();
-                            }
-
-                            if (ordenActualizada) {
-                                return res.json({ success: true, order: ordenActualizada });
-                            }
-                        } else if (check.state === 'PARTIAL_REFUNDED' || check.state === 'FAILED') {
-                            programarSeguimientoOrdenCentralOne(idLimpio, orden.apiOrderId, null, null, true);
-                        }
-                    } catch (eLive) {}
+                const rescatada = await sincronizarYRescatarOrdenEnEjecucionKZ(idLimpio, forzarManual);
+                if (rescatada) {
+                    const objLimpio = rescatada.toObject ? rescatada.toObject() : { ...rescatada };
+                    delete objLimpio.costUSD;
+                    if (objLimpio.internalAccountLogin) delete objLimpio.internalAccountLogin.accountPass;
+                    orden = objLimpio;
                 }
             }
         }
