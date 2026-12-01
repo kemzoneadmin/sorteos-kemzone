@@ -2094,159 +2094,168 @@ function extraerStringCodigoDeElementoCO(cEntry) {
     return '';
 }
 
-// 🏦 Guarda de forma atómica en el Stock Propio (internalCodeStock) de la tarjeta correspondiente en tu Bóveda cualquier código que Central One libere después de una entrega manual o reembolso
+// 🔒 Cola secuencial en RAM para que si Central One libera 2 o más pedidos en el mismo segundo jamás se pisen al guardar en Stock Propio
+let _stockSaveMutexPromise = Promise.resolve();
+
+// 🏦 Guarda de forma atómica y secuencial en el Stock Propio (internalCodeStock) cualquier código que Central One libere después de una entrega manual o reembolso
 async function guardarCodigosRecuperadosEnStockInterno(ordenDB, listaObjetosCodigos = [], codigosPlanos = [], coOrderReference = '') {
-    try {
-        const settings = await StoreSettings.findOne({ key: 'main_settings' });
-        if (!settings) return 0;
-        if (!Array.isArray(settings.arbitrageBaseCards)) settings.arbitrageBaseCards = [];
+    const tareaGuardado = async () => {
+        try {
+            const settings = await StoreSettings.findOne({ key: 'main_settings' });
+            if (!settings) return 0;
+            if (!Array.isArray(settings.arbitrageBaseCards)) settings.arbitrageBaseCards = [];
 
-        const codigosExistentesEnBoveda = new Set();
-        settings.arbitrageBaseCards.forEach(c => {
-            (c.internalCodeStock || []).forEach(cod => {
-                codigosExistentesEnBoveda.add(extraerCodigoCrudoDeTextoFormateado(cod));
-            });
-        });
-
-        let guardadosEnBovedaCount = 0;
-        let guardadosEnPaqueteCount = 0;
-        const detallesGuardados = [];
-        const codigosSinTarjetaBoveda = [];
-
-        const textoOrdenLow = `${ordenDB?.productSlug || ''} ${ordenDB?.productName || ''} ${ordenDB?.algoExecutionState?.platformGroup || ''}`.toLowerCase();
-        const platOrden = detectarPlataformaDeTextoCentralOne(textoOrdenLow);
-
-        const itemsProcesar = Array.isArray(listaObjetosCodigos) && listaObjetosCodigos.length > 0
-            ? listaObjetosCodigos
-            : (Array.isArray(codigosPlanos) && codigosPlanos.length > 0
-                ? [{ cardId: '', catalogItemId: '', sku: ordenDB?.apiProductSku || '', name: `${ordenDB?.productName || ''} ${ordenDB?.packageName || ''}`.trim(), unitClientUSD: Number(ordenDB?.baseAmountUSD || 0), rawCodes: codigosPlanos }]
-                : []);
-
-        for (const itemCode of itemsProcesar) {
-            const platItem = detectarPlataformaDeTextoCentralOne(`${itemCode.name || ''} ${itemCode.sku || ''}`) || platOrden;
-
-            const metaMatch = emparejarItemCentralOneConMetaKZ(
-                {
-                    catalog_item_id: itemCode.catalogItemId || itemCode.centralOneProductId || '',
-                    sku: itemCode.sku || '',
-                    product_name: itemCode.name || `${ordenDB?.productName || ''} ${ordenDB?.packageName || ''}`,
-                    unit_price: itemCode.unitCostUSD || 0
-                },
-                -1,
-                ordenDB?.algoExecutionState?.orderedItemsMeta || [],
-                settings.arbitrageBaseCards
-            );
-
-            // 1. Buscar tarjeta exacta en la Bóveda por cardId, UUID o SKU (verificando que coincida la plataforma)
-            let cPool = settings.arbitrageBaseCards.find(c => {
-                if (itemCode.cardId && c.cardId === itemCode.cardId) return true;
-                if (metaMatch && metaMatch.cardId && c.cardId === metaMatch.cardId) return true;
-                if (itemCode.catalogItemId && String(c.centralOneProductId || '').trim() === String(itemCode.catalogItemId).trim()) return true;
-                if (itemCode.sku && String(c.centralOneSku || '').trim().toUpperCase() === String(itemCode.sku).trim().toUpperCase()) return true;
-                return false;
+            const codigosExistentesEnBoveda = new Set();
+            settings.arbitrageBaseCards.forEach(c => {
+                (c.internalCodeStock || []).forEach(cod => {
+                    codigosExistentesEnBoveda.add(extraerCodigoCrudoDeTextoFormateado(cod));
+                });
             });
 
-            // Si por algún motivo cPool es de otra plataforma distinta a platItem, descartarlo y buscar en la plataforma correcta
-            if (cPool && platItem && String(cPool.platformGroup || '').toLowerCase() !== platItem) {
-                cPool = null;
-            }
+            let guardadosEnBovedaCount = 0;
+            let guardadosEnPaqueteCount = 0;
+            const detallesGuardados = [];
+            const codigosSinTarjetaBoveda = [];
 
-            // 2. Emparejar por plataforma + monto en $ USD (ej. PlayStation + $10 USD -> tarjeta de 10 USD en PlayStation)
-            if (!cPool && platItem) {
-                const montoBuscado = Number(itemCode.unitClientUSD) || extraerNumeroFacialDeTextoServer(`${itemCode.name || ''} ${ordenDB?.packageName || ''}`);
-                if (montoBuscado > 0) {
-                    cPool = settings.arbitrageBaseCards.find(c =>
-                        String(c.platformGroup || '').toLowerCase() === platItem &&
-                        (Math.abs(Number(c.effectiveClientUSD || 0) - montoBuscado) <= 0.35 || Math.abs(Number(c.faceValueOrigin || 0) - montoBuscado) <= 0.35)
-                    );
-                }
-            }
+            const textoOrdenLow = `${ordenDB?.productSlug || ''} ${ordenDB?.productName || ''} ${ordenDB?.algoExecutionState?.platformGroup || ''}`.toLowerCase();
+            const platOrden = detectarPlataformaDeTextoCentralOne(textoOrdenLow);
 
-            const listaCruda = Array.isArray(itemCode.rawCodes) && itemCode.rawCodes.length > 0
-                ? itemCode.rawCodes
-                : (Array.isArray(itemCode.codes) ? itemCode.codes : []);
+            const itemsProcesar = Array.isArray(listaObjetosCodigos) && listaObjetosCodigos.length > 0
+                ? listaObjetosCodigos
+                : (Array.isArray(codigosPlanos) && codigosPlanos.length > 0
+                    ? [{ cardId: '', catalogItemId: '', sku: ordenDB?.apiProductSku || '', name: `${ordenDB?.productName || ''} ${ordenDB?.packageName || ''}`.trim(), unitClientUSD: Number(ordenDB?.baseAmountUSD || 0), rawCodes: codigosPlanos }]
+                    : []);
 
-            for (const rawC of listaCruda) {
-                const limpio = rawC.includes('➔') ? rawC.split('➔').slice(1).join('➔').trim() : String(rawC || '').trim();
-                const clave = extraerCodigoCrudoDeTextoFormateado(limpio);
-                if (!limpio || !clave) continue;
+            for (const itemCode of itemsProcesar) {
+                const textoItem = `${itemCode.name || ''} ${itemCode.sku || ''}`;
+                const platItem = detectarPlataformaDeTextoCentralOne(textoItem) || platOrden;
+                const facialNum = extraerNumeroFacialDeTextoServer(textoItem);
 
-                if (cPool) {
-                    if (!Array.isArray(cPool.internalCodeStock)) cPool.internalCodeStock = [];
-                    if (!codigosExistentesEnBoveda.has(clave)) {
-                        cPool.internalCodeStock.push(limpio);
-                        codigosExistentesEnBoveda.add(clave);
-                        guardadosEnBovedaCount++;
-                        detallesGuardados.push(`[${(cPool.platformGroup || platItem || 'POOL').toUpperCase()}] ${cPool.name}: ${limpio}`);
-                    }
-                } else {
-                    codigosSinTarjetaBoveda.push(limpio);
-                }
-            }
-        }
-
-        // 3. Si era de un paquete individual que no está en la Bóveda, guardarlo en backupPinVault de ese paquete
-        if (codigosSinTarjetaBoveda.length > 0 && ordenDB && ordenDB.productSlug) {
-            const prodDB = await CatalogProduct.findOne({ slug: ordenDB.productSlug });
-            if (prodDB) {
-                const usarAlt = Boolean(prodDB.useAltPricing && Array.isArray(prodDB.altPackages) && prodDB.altPackages.length > 0);
-                const listaPaq = usarAlt ? prodDB.altPackages : (prodDB.packages || []);
-                const pkg = listaPaq.find(p =>
-                    String(p.packageId || '').trim() === String(ordenDB.packageId || '').trim() ||
-                    String(p.name || '').trim().toLowerCase() === String(ordenDB.packageName || '').trim().toLowerCase()
+                const metaMatch = emparejarItemCentralOneConMetaKZ(
+                    {
+                        catalog_item_id: itemCode.catalogItemId || itemCode.centralOneProductId || '',
+                        sku: itemCode.sku || '',
+                        product_name: itemCode.name || `${ordenDB?.productName || ''} ${ordenDB?.packageName || ''}`,
+                        unit_price: itemCode.unitCostUSD || 0
+                    },
+                    -1,
+                    ordenDB?.algoExecutionState?.orderedItemsMeta || [],
+                    settings.arbitrageBaseCards
                 );
-                if (pkg) {
-                    if (!Array.isArray(pkg.backupPinVault)) pkg.backupPinVault = [];
-                    for (const codSuelto of codigosSinTarjetaBoveda) {
-                        if (!pkg.backupPinVault.includes(codSuelto)) {
-                            pkg.backupPinVault.push(codSuelto);
-                            guardadosEnPaqueteCount++;
-                            detallesGuardados.push(`${prodDB.name} (${pkg.name}): ${codSuelto}`);
+
+                // 1. Buscar tarjeta exacta en la Bóveda por cardId, UUID o SKU (verificando plataforma)
+                let cPool = settings.arbitrageBaseCards.find(c => {
+                    if (itemCode.cardId && c.cardId === itemCode.cardId) return true;
+                    if (metaMatch && metaMatch.cardId && c.cardId === metaMatch.cardId) return true;
+                    if (itemCode.catalogItemId && String(c.centralOneProductId || '').trim() === String(itemCode.catalogItemId).trim()) return true;
+                    if (itemCode.sku && String(c.centralOneSku || '').trim().toUpperCase() === String(itemCode.sku).trim().toUpperCase()) return true;
+                    return false;
+                });
+
+                if (cPool && platItem && String(cPool.platformGroup || '').toLowerCase() !== platItem) {
+                    cPool = null;
+                }
+
+                // 2. Emparejar por valor facial exacto (ej. 800000 VND === 800000) o por monto en USD dentro de la misma plataforma
+                if (!cPool && platItem) {
+                    const montoUsdBuscado = Number(itemCode.unitClientUSD) || 0;
+                    cPool = settings.arbitrageBaseCards.find(c => {
+                        if (String(c.platformGroup || '').toLowerCase() !== platItem) return false;
+                        const fCard = Number(c.faceValueOrigin) || extraerNumeroFacialDeTextoServer(`${c.name || ''} ${c.centralOneSku || ''}`);
+                        if (facialNum > 0 && fCard > 0 && Math.abs(facialNum - fCard) < 0.5) return true;
+                        if (montoUsdBuscado > 0 && Math.abs(Number(c.effectiveClientUSD || 0) - montoUsdBuscado) <= 0.35) return true;
+                        return false;
+                    });
+                }
+
+                const listaCruda = Array.isArray(itemCode.rawCodes) && itemCode.rawCodes.length > 0
+                    ? itemCode.rawCodes
+                    : (Array.isArray(itemCode.codes) ? itemCode.codes : []);
+
+                for (const rawC of listaCruda) {
+                    const limpio = rawC.includes('➔') ? rawC.split('➔').slice(1).join('➔').trim() : String(rawC || '').trim();
+                    const clave = extraerCodigoCrudoDeTextoFormateado(limpio);
+                    if (!limpio || !clave) continue;
+
+                    if (cPool) {
+                        if (!Array.isArray(cPool.internalCodeStock)) cPool.internalCodeStock = [];
+                        if (!codigosExistentesEnBoveda.has(clave)) {
+                            cPool.internalCodeStock.push(limpio);
+                            codigosExistentesEnBoveda.add(clave);
+                            guardadosEnBovedaCount++;
+                            detallesGuardados.push(`[${(cPool.platformGroup || platItem || 'POOL').toUpperCase()}] ${cPool.name}: ${limpio}`);
+                        }
+                    } else {
+                        codigosSinTarjetaBoveda.push(limpio);
+                    }
+                }
+            }
+
+            if (codigosSinTarjetaBoveda.length > 0 && ordenDB && ordenDB.productSlug) {
+                const prodDB = await CatalogProduct.findOne({ slug: ordenDB.productSlug });
+                if (prodDB) {
+                    const usarAlt = Boolean(prodDB.useAltPricing && Array.isArray(prodDB.altPackages) && prodDB.altPackages.length > 0);
+                    const listaPaq = usarAlt ? prodDB.altPackages : (prodDB.packages || []);
+                    const pkg = listaPaq.find(p =>
+                        String(p.packageId || '').trim() === String(ordenDB.packageId || '').trim() ||
+                        String(p.name || '').trim().toLowerCase() === String(ordenDB.packageName || '').trim().toLowerCase()
+                    );
+                    if (pkg) {
+                        if (!Array.isArray(pkg.backupPinVault)) pkg.backupPinVault = [];
+                        for (const codSuelto of codigosSinTarjetaBoveda) {
+                            if (!pkg.backupPinVault.includes(codSuelto)) {
+                                pkg.backupPinVault.push(codSuelto);
+                                guardadosEnPaqueteCount++;
+                                detallesGuardados.push(`${prodDB.name} (${pkg.name}): ${codSuelto}`);
+                            }
+                        }
+                        if (guardadosEnPaqueteCount > 0) {
+                            prodDB.markModified('packages');
+                            prodDB.markModified('altPackages');
+                            await prodDB.save();
                         }
                     }
-                    if (guardadosEnPaqueteCount > 0) {
-                        prodDB.markModified('packages');
-                        prodDB.markModified('altPackages');
-                        await prodDB.save();
-                    }
                 }
             }
-        }
 
-        const totalRecuperados = guardadosEnBovedaCount + guardadosEnPaqueteCount;
-        if (totalRecuperados > 0) {
-            settings.markModified('arbitrageBaseCards');
-            await registrarAlertaCentralOne(settings, {
-                type: 'BACK_IN_STOCK',
-                severity: 'OK',
-                title: `🏦 +${totalRecuperados} código(s) guardados automáticamente en tu Stock Propio (${coOrderReference || (ordenDB ? '#' + ordenDB.orderId : 'Central One')})`,
-                detail: `Código liberado por Central One y depositado en tu stock listo para la próxima venta: ${detallesGuardados.join(' • ')}`
-            });
+            const totalRecuperados = guardadosEnBovedaCount + guardadosEnPaqueteCount;
+            if (totalRecuperados > 0) {
+                settings.markModified('arbitrageBaseCards');
+                await registrarAlertaCentralOne(settings, {
+                    type: 'BACK_IN_STOCK',
+                    severity: 'OK',
+                    title: `🏦 +${totalRecuperados} código(s) guardados automáticamente en tu Stock Propio (${coOrderReference || (ordenDB ? '#' + ordenDB.orderId : 'Central One')})`,
+                    detail: `Código liberado por Central One y depositado en tu stock listo para la próxima venta: ${detallesGuardados.join(' • ')}`
+                });
 
-            await StoreSettings.collection.updateOne(
-                { key: 'main_settings' },
-                {
-                    $set: {
-                        arbitrageBaseCards: settings.arbitrageBaseCards.map(c => (c.toObject ? c.toObject() : c)),
-                        centralOneAlerts: settings.centralOneAlerts
+                await StoreSettings.collection.updateOne(
+                    { key: 'main_settings' },
+                    {
+                        $set: {
+                            arbitrageBaseCards: settings.arbitrageBaseCards.map(c => (c.toObject ? c.toObject() : c)),
+                            centralOneAlerts: settings.centralOneAlerts
+                        }
                     }
-                }
-            );
+                );
 
-            // Invalidar caché en RAM al instante para que el navegador vea el nuevo código en Stock Propio de inmediato
-            if (typeof _ramFastSettingsTs !== 'undefined') _ramFastSettingsTs = 0;
-            if (typeof _ramBootstrapPayload !== 'undefined') _ramBootstrapPayload = null;
-            if (typeof _ramBootstrapTs !== 'undefined') _ramBootstrapTs = 0;
+                if (typeof _ramFastSettingsTs !== 'undefined') _ramFastSettingsTs = 0;
+                if (typeof _ramBootstrapPayload !== 'undefined') _ramBootstrapPayload = null;
+                if (typeof _ramBootstrapTs !== 'undefined') _ramBootstrapTs = 0;
 
-            setImmediate(() => {
-                recalcularPreciosYAlgoritmoTiendaKZ().catch(() => {});
-            });
+                setImmediate(() => {
+                    recalcularPreciosYAlgoritmoTiendaKZ().catch(() => {});
+                });
+            }
+            return totalRecuperados;
+        } catch (e) {
+            console.error('Aviso guardando en stock interno:', e.message);
+            return 0;
         }
-        return totalRecuperados;
-    } catch (e) {
-        console.error('Aviso guardando en stock interno:', e.message);
-        return 0;
-    }
+    };
+
+    const ejecucionEnFila = _stockSaveMutexPromise.then(tareaGuardado, tareaGuardado);
+    _stockSaveMutexPromise = ejecucionEnFila.catch(() => {});
+    return ejecucionEnFila;
 }
 
 // 🔎 CONSULTAR ESTADO DETALLADO, CÓDIGOS ENTREGADOS Y LÍNEAS FALTANTES EN CENTRAL ONE
@@ -2294,7 +2303,6 @@ async function verificarYExtraerEntregaCentralOne(coOrderId, headers, poolCards 
             rawCodeItems = [];
         }
 
-        // Respaldo: si /codes vino vacío pero las líneas de GET /orders/:id ya traen códigos embebidos
         if (rawCodeItems.length === 0 && lines.some(l => Array.isArray(l.codes) || Array.isArray(l.vouchers) || Array.isArray(l.pins) || l.code || l.pin || l.voucher_code)) {
             rawCodeItems = lines;
         }
@@ -2364,7 +2372,6 @@ async function verificarYExtraerEntregaCentralOne(coOrderId, headers, poolCards 
 
     if (totalDeliveredCount > 0 || esCompletadaCO || st === 'partially_completed') {
         await extraerCodigosDesdeEndpointOLineas();
-        // Si la orden es de códigos PIN y Central One acaba de marcarla 'completed' pero /codes tardó medio segundo en indexar, reintentar 1 vez
         const requierePinCodigo = Boolean(esSteamOrder || (algoState && algoState.isAlgorithmOrder) || lines.some(l => !l.target_payload));
         if (esCompletadaCO && codigosPlanos.length === 0 && requierePinCodigo) {
             await new Promise(r => setTimeout(r, 700));
@@ -2470,7 +2477,7 @@ function extraerCodigoCrudoDeTextoFormateado(codeStr) {
     return str.toUpperCase();
 }
 
-// 🔑 LOCALIZADOR AUTOMÁTICO DE UUID EN CENTRAL ONE PARA ÓRDENES EN EJECUTANDO_API QUE SUFRIERON TIMEOUT (kz-ord-... O VACÍAS)
+// 🔑 LOCALIZADOR AUTOMÁTICO DE UUID EN CENTRAL ONE PARA ÓRDENES EN EJECUTANDO_API QUE SUFRIERON TIMEOUT
 async function resolverUuidOrdenCentralOneEnEjecucionKZ(ordenDB, headers = null, fallbackIdempKey = '', fallbackBody = null) {
     if (!ordenDB) return '';
     if (!headers) headers = obtenerHeadersCentralOne();
@@ -2484,7 +2491,6 @@ async function resolverUuidOrdenCentralOneEnEjecucionKZ(ordenDB, headers = null,
     const algoState = ordenDB.algoExecutionState || {};
     const orderIdUp = String(ordenDB.orderId || '').trim().toUpperCase();
 
-    // 1. Intentar localizar primero en GET /api/v1/orders?limit=40 de Central One (100% lectura segura)
     try {
         const [resList, otrasOrdenesConId] = await Promise.all([
             axios.get(`${CENTRAL_ONE_BASE_URL}/orders?limit=40`, { headers, timeout: 12000 }),
@@ -2505,7 +2511,6 @@ async function resolverUuidOrdenCentralOneEnEjecucionKZ(ordenDB, headers = null,
 
         const itemsList = resList.data?.orders || resList.data?.items || resList.data?.data || (Array.isArray(resList.data) ? resList.data : []);
 
-        // Pasada 1A: Coincidencia directa por nota o idempotency_key en el listado
         for (const coOrd of itemsList) {
             if (!coOrd || !coOrd.id) continue;
             const nota = String(coOrd.note || coOrd.notes || coOrd.customer_reference || '');
@@ -2517,7 +2522,6 @@ async function resolverUuidOrdenCentralOneEnEjecucionKZ(ordenDB, headers = null,
             }
         }
 
-        // Pasada 1B: Inspeccionar detalle GET /orders/:id de pedidos recientes no asignados a ninguna otra orden en MongoDB
         const refTimeMs = new Date(ordenDB.timerStartedAt || ordenDB.claimedAt || ordenDB.fecha || Date.now()).getTime();
         const itemsEsperadosMeta = (Array.isArray(algoState.currentBatchItems) && algoState.currentBatchItems.length > 0)
             ? algoState.currentBatchItems
@@ -2529,11 +2533,10 @@ async function resolverUuidOrdenCentralOneEnEjecucionKZ(ordenDB, headers = null,
             if (st === 'failed' || st === 'cancelled') return false;
             if (coOrd.created_at) {
                 const cMs = new Date(coOrd.created_at).getTime();
-                // Ventana amplia alrededor del momento de la orden
                 if (cMs < (new Date(ordenDB.fecha || refTimeMs).getTime() - 10 * 60 * 1000)) return false;
             }
             return true;
-        }).slice(0, 10);
+        }).slice(0, 12);
 
         for (const cand of candidatosSinAsignar) {
             try {
@@ -2549,7 +2552,6 @@ async function resolverUuidOrdenCentralOneEnEjecucionKZ(ordenDB, headers = null,
                     return ordenDB.apiOrderId;
                 }
 
-                // Si Central One no devuelve note/idempotency_key en el GET, verificar coincidencia exacta de ítems pedidos + ventana de tiempo cercana a la aprobación
                 const linesCO = Array.isArray(fullCo.items) ? fullCo.items : [];
                 if (itemsEsperadosMeta.length > 0 && linesCO.length === itemsEsperadosMeta.length) {
                     const todosCoinciden = itemsEsperadosMeta.every(metaIt => {
@@ -2580,7 +2582,6 @@ async function resolverUuidOrdenCentralOneEnEjecucionKZ(ordenDB, headers = null,
         }
     } catch (eList) {}
 
-    // 2. Respaldo por Replay de Idempotency-Key si aún no apareció en el listado
     const pendingIdemp = algoState.pendingReplacementIdempKey ||
                          fallbackIdempKey ||
                          (apiIdActual.startsWith('kz-ord-') ? apiIdActual : '');
@@ -2672,9 +2673,8 @@ function programarSeguimientoOrdenCentralOne(orderIdKZ, coOrderId, fallbackIdemp
                 }
             }
 
-            // Si aún no se resolvió el UUID (ej. Central One sigue procesando el POST original), reintentar en 4s sin matar el vigilante
             if (!currentCoOrderId) {
-                if (Date.now() - inicioMs < 30 * 60 * 1000) {
+                if (Date.now() - inicioMs < 45 * 60 * 1000) {
                     activeCentralOnePollers.set(orderIdKZ, setTimeout(cicloRevision, 4000));
                 } else {
                     activeCentralOnePollers.delete(orderIdKZ);
@@ -2689,8 +2689,9 @@ function programarSeguimientoOrdenCentralOne(orderIdKZ, coOrderId, fallbackIdemp
 
             const check = await verificarYExtraerEntregaCentralOne(currentCoOrderId, headers, poolCards, esSteamOrd, Number(ordenDB.baseAmountUSD || 0), algoState, platHint);
 
+            // 🏦 Si la orden YA fue cerrada manualmente o rechazada/reembolsada en Kem!Zone, rescatar cada código que Central One vaya liberando (incluso si va 1 de 2 en PROCESSING)
             if (ordenDB.cancelledByDelayRefund || ordenDB.status === 'RECHAZADO' || ordenDB.status === 'ENTREGADO') {
-                if (check.state === 'COMPLETED' || check.state === 'PARTIAL_REFUNDED') {
+                if (Array.isArray(check.codigosPorItem) && check.codigosPorItem.length > 0) {
                     const codigosYaDadosAlCliente = new Set(
                         String(ordenDB.deliveredCode || '')
                             .split(/\s*\|\s*|\r?\n/)
@@ -2707,7 +2708,10 @@ function programarSeguimientoOrdenCentralOne(orderIdKZ, coOrderId, fallbackIdemp
                     if (itemsParaGuardar.length > 0) {
                         await guardarCodigosRecuperadosEnStockInterno(ordenDB, itemsParaGuardar, [], check.referenceCode || currentCoOrderId);
                     }
+                }
 
+                // Solo detener el vigilante cuando Central One ya terminó con TODAS las tarjetas del pedido (COMPLETED o FAILED)
+                if ((check.state === 'COMPLETED' && (check.codigosPorItem || []).length > 0) || check.state === 'FAILED' || check.state === 'PARTIAL_REFUNDED') {
                     algoState.coLateCodesRecovered = true;
                     ordenDB.algoExecutionState = algoState;
                     ordenDB.markModified('algoExecutionState');
@@ -2715,16 +2719,9 @@ function programarSeguimientoOrdenCentralOne(orderIdKZ, coOrderId, fallbackIdemp
                     activeCentralOnePollers.delete(orderIdKZ);
                     return;
                 }
-                if (check.state === 'FAILED') {
-                    algoState.coLateCodesRecovered = true;
-                    ordenDB.algoExecutionState = algoState;
-                    ordenDB.markModified('algoExecutionState');
-                    await ordenDB.save();
-                    activeCentralOnePollers.delete(orderIdKZ);
-                    return;
-                }
+
                 if (Date.now() - inicioMs < 6 * 60 * 60 * 1000) {
-                    activeCentralOnePollers.set(orderIdKZ, setTimeout(cicloRevision, 25000));
+                    activeCentralOnePollers.set(orderIdKZ, setTimeout(cicloRevision, 20000));
                 } else {
                     activeCentralOnePollers.delete(orderIdKZ);
                 }
@@ -3013,14 +3010,32 @@ function programarSeguimientoOrdenCentralOne(orderIdKZ, coOrderId, fallbackIdemp
                 return;
             }
 
-            // ⏳ CASO D: SIGUE EN PROCESO EN CENTRAL ONE -> SONDEO RÁPIDO CADA 2.5s LOS PRIMEROS 2 MINUTOS
-            if (algoState && check.deliveredCardsCount !== undefined) {
-                const prevCount = (algoState.deliveredCodesList ? algoState.deliveredCodesList.length : 0) + Number(check.deliveredCardsCount || 0);
-                if (algoState.deliveredCardsCount !== prevCount) {
-                    algoState.deliveredCardsCount = prevCount;
+            // ⏳ CASO D: SIGUE EN PROCESO ("RECIBIDA") EN CENTRAL ONE -> Si ya entregó 1 de 2 códigos (como 75.000 VND en #KZ-260635), guardarlo de inmediato en deliveredCodesList
+            if (algoState) {
+                let huboNuevoCodigoParcial = false;
+                if (Array.isArray(check.codigosPlanos) && check.codigosPlanos.length > 0) {
+                    if (!Array.isArray(algoState.deliveredCodesList)) algoState.deliveredCodesList = [];
+                    const vistosRaw = new Set(algoState.deliveredCodesList.map(extraerCodigoCrudoDeTextoFormateado));
+                    for (const codParcial of check.codigosPlanos) {
+                        const rk = extraerCodigoCrudoDeTextoFormateado(codParcial);
+                        if (rk && !vistosRaw.has(rk)) {
+                            vistosRaw.add(rk);
+                            algoState.deliveredCodesList.push(codParcial);
+                            huboNuevoCodigoParcial = true;
+                        }
+                    }
+                }
+
+                const totalListosAhora = Array.isArray(algoState.deliveredCodesList) && algoState.deliveredCodesList.length > 0
+                    ? algoState.deliveredCodesList.length
+                    : Number(check.deliveredCardsCount || 0);
+
+                if (huboNuevoCodigoParcial || algoState.deliveredCardsCount !== totalListosAhora) {
+                    algoState.deliveredCardsCount = totalListosAhora;
                     ordenDB.algoExecutionState = algoState;
                     ordenDB.markModified('algoExecutionState');
                     await ordenDB.save();
+                    if (typeof invalidarCacheColaTrabajadorRAM === 'function') invalidarCacheColaTrabajadorRAM();
                 }
             }
 
@@ -10648,7 +10663,7 @@ async function ejecutarRescateYCorreccionCodigosSueltosCentralOne({ mode = 'AUTO
         }
         if (!Array.isArray(settings.arbitrageBaseCards)) settings.arbitrageBaseCards = [];
 
-        // 1. Obtener todas las órdenes de Kem!Zone para mapear códigos ya entregados y los IDs/Llaves de Central One
+        // 1. Obtener las órdenes de Kem!Zone ordenadas de MÁS RECIENTE A MÁS ANTIGUA (.sort({ fecha: -1 }))
         const [ordenesKzTodas, productosTodos] = await Promise.all([
             Order.find({
                 $or: [
@@ -10659,7 +10674,11 @@ async function ejecutarRescateYCorreccionCodigosSueltosCentralOne({ mode = 'AUTO
                     { status: 'EJECUTANDO_API' },
                     { status: 'EN_PROCESO' }
                 ]
-            }).select('orderId status fecha productName packageName apiOrderId deliveredCode cancelledByDelayRefund algoExecutionState').lean(),
+            })
+            .sort({ fecha: -1 })
+            .limit(800)
+            .select('orderId status fecha productName packageName apiOrderId deliveredCode cancelledByDelayRefund algoExecutionState')
+            .lean(),
             CatalogProduct.collection.find(
                 {},
                 { projection: { 'packages.backupPinVault': 1, 'altPackages.backupPinVault': 1 } }
@@ -10686,7 +10705,7 @@ async function ejecutarRescateYCorreccionCodigosSueltosCentralOne({ mode = 'AUTO
                 coOrderIdsEnEjecucionActivaSet.add(apiIdClean);
             }
 
-            // Solo marcar como "entregado al cliente" lo que realmente está en o.deliveredCode cuando la orden NO fue rechazada/cancelada
+            // Bloquear ÚNICAMENTE los códigos que de verdad se le entregaron al cliente en o.deliveredCode
             if (o.deliveredCode && o.status !== 'RECHAZADO' && !o.cancelledByDelayRefund) {
                 String(o.deliveredCode).split(/\s*\|\s*|\r?\n/).forEach(c => {
                     const k = extraerCodigoCrudoDeTextoFormateado(c);
@@ -10694,25 +10713,18 @@ async function ejecutarRescateYCorreccionCodigosSueltosCentralOne({ mode = 'AUTO
                 });
             }
 
-            // Si la orden fue cerrada manualmente mientras Central One seguía pendiente (manuallyCompletedWhilePendingCO) o fue rechazada,
-            // NO bloquear los códigos de deliveredCodesList para que puedan rescatarse al Stock Propio
-            const fueCerradaManualORechazada = Boolean(
-                o.status === 'RECHAZADO' ||
-                o.cancelledByDelayRefund ||
-                o.algoExecutionState?.manuallyCompletedWhilePendingCO ||
-                String(o.apiOrderId || '').startsWith('MANUAL-')
-            );
-
-            const listaAlgo = o.algoExecutionState?.deliveredCodesList;
-            if (Array.isArray(listaAlgo) && !fueCerradaManualORechazada) {
-                listaAlgo.forEach(c => {
-                    const k = extraerCodigoCrudoDeTextoFormateado(c);
-                    if (k && k.length >= 4) codigosEntregadosAClientesSet.add(k);
-                });
+            // Si la orden aún está en EJECUTANDO_API o EN_PROCESO esperando completarse, proteger sus códigos parciales reservados
+            if (o.status === 'EJECUTANDO_API' || o.status === 'EN_PROCESO') {
+                const listaAlgo = o.algoExecutionState?.deliveredCodesList;
+                if (Array.isArray(listaAlgo)) {
+                    listaAlgo.forEach(c => {
+                        const k = extraerCodigoCrudoDeTextoFormateado(c);
+                        if (k && k.length >= 4) codigosEntregadosAClientesSet.add(k);
+                    });
+                }
             }
         });
 
-        // 🔑 Recupera el UUID real de Central One para cualquier orden que haya quedado con llave "kz-ord-..." tras un timeout de 22s (como #KZ-800021)
         const resolverUuidDesdeIdempotencyKeyKZ = async (ordDoc) => {
             try {
                 const algoSt = ordDoc?.algoExecutionState || {};
@@ -10723,7 +10735,7 @@ async function ejecutarRescateYCorreccionCodigosSueltosCentralOne({ mode = 'AUTO
 
                 let bodyReplay = algoSt.pendingReplacementBody || null;
                 if (!bodyReplay) {
-                    const itemsMeta = (Array.isArray(algoSt.currentBatchItems) && algoSt.currentBatchItems.length > 0)
+                    const itemsMeta = (Array.isArray(algoSt.currentBatchItems) && algoState?.currentBatchItems?.length > 0)
                         ? algoSt.currentBatchItems
                         : (Array.isArray(algoSt.orderedItemsMeta) ? algoSt.orderedItemsMeta : []);
                     const itemsValidos = itemsMeta.filter(it => it && it.centralOneProductId);
@@ -10760,7 +10772,7 @@ async function ejecutarRescateYCorreccionCodigosSueltosCentralOne({ mode = 'AUTO
             return '';
         };
 
-const extraerOrderIdKzDeObjetoCentralOne = (coObj) => {
+        const extraerOrderIdKzDeObjetoCentralOne = (coObj) => {
             if (!coObj) return '';
             const idemp = String(coObj.idempotency_key || coObj.idempotencyKey || '').trim();
             const nota = String(coObj.note || coObj.notes || coObj.customer_reference || '').trim();
@@ -10825,7 +10837,7 @@ const extraerOrderIdKzDeObjetoCentralOne = (coObj) => {
             });
         });
 
-        // 3. Resolver qué pedidos de Central One vamos a inspeccionar
+        // 3. Armar lista de pedidos de Central One a inspeccionar (PONIENDO PRIMERO LOS RECIENTES DE CENTRAL ONE)
         const coOrdersToInspect = [];
         const vistosCoId = new Set();
         let ignoradosPortalDirectoCount = 0;
@@ -10849,7 +10861,7 @@ const extraerOrderIdKzDeObjetoCentralOne = (coObj) => {
         if (mode === 'BY_ORDER') {
             const qRaw = String(orderQuery || '').trim().replace(/^#/, '');
             if (!qRaw) {
-                return { success: false, statusHttp: 400, error: 'Ingresa la referencia (ej: KZ-800021 o CO-ORD-...) o UUID del pedido.' };
+                return { success: false, statusHttp: 400, error: 'Ingresa la referencia (ej: KZ-206075 o CO-ORD-20261130-DF4A76) o UUID del pedido.' };
             }
 
             const ordKz = await Order.findOne({
@@ -10869,21 +10881,26 @@ const extraerOrderIdKzDeObjetoCentralOne = (coObj) => {
                     const uuidResuelto = await resolverUuidDesdeIdempotencyKeyKZ(ordKz);
                     if (uuidResuelto) idUsar = uuidResuelto;
                 }
-                if (idUsar) agregarCoOrder(idUsar, ordKz.orderId, true, ordKz.orderId);
+                if (idUsar && !idUsar.startsWith('MANUAL-')) agregarCoOrder(idUsar, ordKz.orderId, true, ordKz.orderId);
             }
 
             if (coOrdersToInspect.length === 0) {
                 const qUp = qRaw.toUpperCase();
-                if (qUp.startsWith('C1-') || qUp.startsWith('CO-ORD-')) {
-                    try {
-                        const resList = await axios.get(`${CENTRAL_ONE_BASE_URL}/orders?limit=60`, { headers, timeout: 12000 });
-                        const itemsList = resList.data?.orders || resList.data?.items || resList.data?.data || [];
-                        const matchRef = itemsList.find(x => String(x.reference_code || '').trim().toUpperCase() === qUp);
-                        if (matchRef && matchRef.id) {
-                            agregarCoOrder(matchRef.id, matchRef.reference_code, true);
-                        }
-                    } catch (eList) {}
-                } else {
+                try {
+                    const resList = await axios.get(`${CENTRAL_ONE_BASE_URL}/orders?limit=80`, { headers, timeout: 12000 });
+                    const itemsList = resList.data?.orders || resList.data?.items || resList.data?.data || [];
+                    const matchRef = itemsList.find(x =>
+                        String(x.reference_code || '').trim().toUpperCase() === qUp ||
+                        String(x.id || '').trim().toUpperCase() === qUp ||
+                        extraerOrderIdKzDeObjetoCentralOne(x) === qUp ||
+                        extraerOrderIdKzDeObjetoCentralOne(x) === `KZ-${qUp}`
+                    );
+                    if (matchRef && matchRef.id) {
+                        agregarCoOrder(matchRef.id, matchRef.reference_code, true, extraerOrderIdKzDeObjetoCentralOne(matchRef));
+                    } else if (!qUp.startsWith('C1-') && !qUp.startsWith('CO-ORD-') && !qUp.startsWith('KZ-')) {
+                        agregarCoOrder(qRaw, qRaw, true);
+                    }
+                } catch (eList) {
                     agregarCoOrder(qRaw, qRaw, true);
                 }
             }
@@ -10896,56 +10913,29 @@ const extraerOrderIdKzDeObjetoCentralOne = (coObj) => {
                 };
             }
         } else {
-            // Primero liberar cualquier orden que esté actualmente en EJECUTANDO_API antes de escanear códigos sueltos
             if (typeof barridoAutomaticoOrdenesEnEjecucionKZ === 'function') {
                 await barridoAutomaticoOrdenesEnEjecucionKZ();
             }
 
-            // 🔒 MODO AUTO_SCAN: Resuelve órdenes de MongoDB candidatas a rescate (Rechazadas, Canceladas por demora, Cerradas Manualmente o Reemplazadas)
-            for (const o of (ordenesKzTodas || [])) {
-                if (o.status === 'EJECUTANDO_API' || o.status === 'EN_PROCESO') continue;
-                let apiId = String(o.apiOrderId || '').trim();
-                if (coOrderIdsEnEjecucionActivaSet.has(apiId)) continue;
-
-                const tieneIdempPendiente = apiId.startsWith('kz-ord-') || Boolean(o.algoExecutionState?.pendingReplacementIdempKey);
-                const esCandidataRescate = (
-                    o.status === 'RECHAZADO' ||
-                    o.cancelledByDelayRefund === true ||
-                    o.algoExecutionState?.manuallyCompletedWhilePendingCO === true ||
-                    tieneIdempPendiente ||
-                    (Array.isArray(o.algoExecutionState?.processedPartialOrderIds) && o.algoExecutionState.processedPartialOrderIds.length > 0)
-                );
-
-                if (!esCandidataRescate) continue;
-
-                if (apiId.startsWith('kz-ord-') || (!apiId && o.algoExecutionState?.pendingReplacementIdempKey)) {
-                    const uuidRecuperado = await resolverUuidDesdeIdempotencyKeyKZ(o);
-                    if (uuidRecuperado) apiId = uuidRecuperado;
-                }
-
-                if (apiId && !coOrderIdsEnEjecucionActivaSet.has(apiId)) {
-                    agregarCoOrder(apiId, o.orderId, true, o.orderId);
-                }
-                for (const pid of (o.algoExecutionState?.processedPartialOrderIds || [])) {
-                    if (pid && !coOrderIdsEnEjecucionActivaSet.has(String(pid).trim())) {
-                        agregarCoOrder(pid, o.orderId, true, o.orderId);
-                    }
-                }
-            }
-
+            // PASO 3A (PRIORIDAD MÁXIMA): Consultar PRIMERO los últimos 50 pedidos de Central One (como CO-ORD-20261130-DF4A76 de 800.000 VND)
             try {
-                const resList = await axios.get(`${CENTRAL_ONE_BASE_URL}/orders?limit=30`, { headers, timeout: 12000 });
+                const resList = await axios.get(`${CENTRAL_ONE_BASE_URL}/orders?limit=50`, { headers, timeout: 12000 });
                 const itemsList = resList.data?.orders || resList.data?.items || resList.data?.data || [];
                 const ahoraMs = Date.now();
 
                 itemsList.forEach(coOrd => {
+                    if (!coOrd || !coOrd.id) return;
                     const st = String(coOrd.status || '').toLowerCase();
-                    if ((st !== 'completed' && st !== 'partially_completed') || !coOrd.id) return;
-                    if (coOrderIdsEnEjecucionActivaSet.has(coOrd.id)) return;
+                    if (st === 'failed' || st === 'cancelled') return;
 
-                    if (isBackgroundAuto && coOrd.created_at) {
+                    // Si el pedido sigue en 'received'/'processing' y su orden en KemZone aún está en ejecución activa, dejar que la maneje su propio poller
+                    if (coOrderIdsEnEjecucionActivaSet.has(coOrd.id) && st !== 'completed' && st !== 'partially_completed') {
+                        return;
+                    }
+
+                    if (isBackgroundAuto && coOrd.created_at && (st === 'received' || st === 'processing')) {
                         const edadMs = ahoraMs - new Date(coOrd.created_at).getTime();
-                        if (edadMs >= 0 && edadMs < 3 * 60 * 1000) return;
+                        if (edadMs >= 0 && edadMs < 2 * 60 * 1000) return;
                     }
 
                     const kzIdDetectado = extraerOrderIdKzDeObjetoCentralOne(coOrd);
@@ -10966,16 +10956,50 @@ const extraerOrderIdKzDeObjetoCentralOne = (coObj) => {
                     }
                 });
             } catch (eList) {}
+
+            // PASO 3B: Agregar órdenes de MongoDB candidatas a rescate (ordenadas de más reciente a más antigua)
+            for (const o of (ordenesKzTodas || [])) {
+                if (o.status === 'EJECUTANDO_API' || o.status === 'EN_PROCESO') continue;
+                let apiId = String(o.apiOrderId || '').trim();
+                if (coOrderIdsEnEjecucionActivaSet.has(apiId)) continue;
+
+                const tieneIdempPendiente = apiId.startsWith('kz-ord-') || Boolean(o.algoExecutionState?.pendingReplacementIdempKey);
+                const esCandidataRescate = (
+                    o.status === 'RECHAZADO' ||
+                    o.cancelledByDelayRefund === true ||
+                    o.algoExecutionState?.manuallyCompletedWhilePendingCO === true ||
+                    String(o.apiOrderId || '').startsWith('MANUAL-') ||
+                    tieneIdempPendiente ||
+                    (Array.isArray(o.algoExecutionState?.processedPartialOrderIds) && o.algoExecutionState.processedPartialOrderIds.length > 0)
+                );
+
+                if (!esCandidataRescate) continue;
+
+                if (apiId.startsWith('kz-ord-') || (!apiId && o.algoExecutionState?.pendingReplacementIdempKey)) {
+                    const uuidRecuperado = await resolverUuidDesdeIdempotencyKeyKZ(o);
+                    if (uuidRecuperado) apiId = uuidRecuperado;
+                }
+
+                if (apiId && !apiId.startsWith('MANUAL-') && !coOrderIdsEnEjecucionActivaSet.has(apiId)) {
+                    agregarCoOrder(apiId, o.orderId, true, o.orderId);
+                }
+                for (const pid of (o.algoExecutionState?.processedPartialOrderIds || [])) {
+                    if (pid && !coOrderIdsEnEjecucionActivaSet.has(String(pid).trim())) {
+                        agregarCoOrder(pid, o.orderId, true, o.orderId);
+                    }
+                }
+            }
         }
 
         let totalRescatados = 0;
         let totalReubicados = 0;
+        let totalInyectadosEnColaActiva = 0;
         let yaEntregadosCount = 0;
         let yaEnStockCount = 0;
         const desgloseRescatados = [];
         const sinTarjetaMatch = [];
 
-        const lotesInspeccion = coOrdersToInspect.slice(0, isBackgroundAuto ? 15 : 25);
+        const lotesInspeccion = coOrdersToInspect.slice(0, isBackgroundAuto ? 30 : 55);
 
         for (const coTarget of lotesInspeccion) {
             try {
@@ -10994,20 +11018,46 @@ const extraerOrderIdKzDeObjetoCentralOne = (coObj) => {
                                  extraerOrderIdKzDeObjetoCentralOne(check.raw) ||
                                  (mapaOrdenesKzPorCoUuid.get(coTarget.id)?.orderId || '');
 
-                // 🔒 CANDADO ESTRICTO: Si estamos en AUTO_SCAN y el pedido de Central One NO tiene un ID #KZ-XXXXXX ni está vinculado a ninguna orden de Kem!Zone, es una compra directa de portal/WhatsApp y se ignora al 100%
+                // 🔒 CANDADO ESTRICTO: Si es AUTO_SCAN y el pedido de Central One NO tiene firma de Kem!Zone (#KZ-...), es una compra directa de portal/WhatsApp y se ignora al 100%
                 if (mode !== 'BY_ORDER' && !kzIdReal && !coTarget.confirmedKzOrigin && !tieneHuellaDigitalKemZone(check.raw, coTarget.id)) {
                     ignoradosPortalDirectoCount++;
                     continue;
                 }
 
-                // Si el pedido pertenece a una orden #KZ-XXXXXX que todavía está en EJECUTANDO_API, entregárselo al cliente de esa orden en lugar de meterlo al Stock Propio
+                // Verificar estado actual de la orden en Kem!Zone
                 if (kzIdReal) {
-                    const ordVinc = mapaOrdenesKzPorId.get(kzIdReal) || await Order.findOne({ orderId: kzIdReal }).select('orderId status deliveredCode').lean();
+                    const ordVinc = await Order.findOne({ orderId: kzIdReal });
                     if (ordVinc && (ordVinc.status === 'EJECUTANDO_API' || ordVinc.status === 'EN_PROCESO')) {
-                        if (typeof sincronizarYRescatarOrdenEnEjecucionKZ === 'function') {
+                        // Si la orden está toda completada en Central One, entregársela al cliente
+                        if (check.state === 'COMPLETED' && typeof sincronizarYRescatarOrdenEnEjecucionKZ === 'function') {
                             await sincronizarYRescatarOrdenEnEjecucionKZ(kzIdReal, true);
+                            yaEntregadosCount++;
+                            continue;
                         }
-                        yaEntregadosCount++;
+                        // Si la orden sigue en "Recibida" con 1 entregada y 1 en curso (como #KZ-260635), guardar el código ya entregado dentro de la orden en tu Cola
+                        if (Array.isArray(check.codigosPlanos) && check.codigosPlanos.length > 0) {
+                            const algoSt = ordVinc.algoExecutionState || {};
+                            if (!Array.isArray(algoSt.deliveredCodesList)) algoSt.deliveredCodesList = [];
+                            const vistosOrd = new Set(algoSt.deliveredCodesList.map(extraerCodigoCrudoDeTextoFormateado));
+                            let agregoParcial = false;
+                            for (const cParcial of check.codigosPlanos) {
+                                const rk = extraerCodigoCrudoDeTextoFormateado(cParcial);
+                                if (rk && !vistosOrd.has(rk)) {
+                                    vistosOrd.add(rk);
+                                    algoSt.deliveredCodesList.push(cParcial);
+                                    codigosEntregadosAClientesSet.add(rk);
+                                    agregoParcial = true;
+                                    totalInyectadosEnColaActiva++;
+                                }
+                            }
+                            if (agregoParcial) {
+                                algoSt.deliveredCardsCount = algoSt.deliveredCodesList.length;
+                                ordVinc.algoExecutionState = algoSt;
+                                ordVinc.markModified('algoExecutionState');
+                                await ordVinc.save();
+                                if (typeof invalidarCacheColaTrabajadorRAM === 'function') invalidarCacheColaTrabajadorRAM();
+                            }
+                        }
                         continue;
                     }
                 }
@@ -11019,7 +11069,8 @@ const extraerOrderIdKzDeObjetoCentralOne = (coObj) => {
                 for (const itemCode of check.codigosPorItem) {
                     const textoItemCO = `${itemCode.name || ''} ${itemCode.sku || ''}`;
                     const platRealCO = detectarPlataformaDeTextoCentralOne(textoItemCO);
-                    const montoFacialCO = extraerNumeroFacialDeTextoServer(textoItemCO) || Number(itemCode.unitClientUSD || 0);
+                    const montoFacialCO = extraerNumeroFacialDeTextoServer(textoItemCO);
+                    const montoUsdCO = Number(itemCode.unitClientUSD || 0);
 
                     const metaMatch = emparejarItemCentralOneConMetaKZ(
                         {
@@ -11042,12 +11093,15 @@ const extraerOrderIdKzDeObjetoCentralOne = (coObj) => {
                         return false;
                     });
 
-                    if (!cPool && platRealCO && montoFacialCO > 0) {
-                        cPool = settings.arbitrageBaseCards.find(c =>
-                            String(c.platformGroup || '').toLowerCase() === platRealCO &&
-                            (Math.abs(Number(c.effectiveClientUSD || 0) - montoFacialCO) <= 0.35 ||
-                             Math.abs(Number(c.faceValueOrigin || 0) - montoFacialCO) <= 0.35)
-                        );
+                    // Emparejar por valor facial exacto (ej. 800000 VND === 800000) o monto en USD dentro de la misma plataforma
+                    if (!cPool && platRealCO) {
+                        cPool = settings.arbitrageBaseCards.find(c => {
+                            if (String(c.platformGroup || '').toLowerCase() !== platRealCO) return false;
+                            const fCard = Number(c.faceValueOrigin) || extraerNumeroFacialDeTextoServer(`${c.name || ''} ${c.centralOneSku || ''}`);
+                            if (montoFacialCO > 0 && fCard > 0 && Math.abs(montoFacialCO - fCard) < 0.5) return true;
+                            if (montoUsdCO > 0 && Math.abs(Number(c.effectiveClientUSD || 0) - montoUsdCO) <= 0.35) return true;
+                            return false;
+                        });
                     }
 
                     const listaCruda = Array.isArray(itemCode.rawCodes) && itemCode.rawCodes.length > 0
@@ -11093,7 +11147,8 @@ const extraerOrderIdKzDeObjetoCentralOne = (coObj) => {
                             cPool.internalCodeStock.push(limpio);
                             mapaCodigoATarjetaActual.set(clave, cPool);
                             totalRescatados++;
-                            desgloseRescatados.push(`<li><b>[${(cPool.platformGroup || '').toUpperCase()}] ${cPool.name}</b> (${check.referenceCode || coTarget.reference_code}): <code style="color:#00e676; font-weight:900;">${limpio}</code></li>`);
+                            const etiquetaOrdenKz = kzIdReal ? ` • Orden #${kzIdReal}` : '';
+                            desgloseRescatados.push(`<li><b>[${(cPool.platformGroup || '').toUpperCase()}] ${cPool.name}</b> (${check.referenceCode || coTarget.reference_code}${etiquetaOrdenKz}): <code style="color:#00e676; font-weight:900;">${limpio}</code></li>`);
                         } else {
                             sinTarjetaMatch.push(`<li><b>${itemCode.name || itemCode.sku || 'Tarjeta no vinculada'}</b> (${check.referenceCode || coTarget.reference_code}): <code style="color:#ffb700; font-weight:900;">${limpio}</code> <i>(Importa primero esta tarjeta base a la Bóveda para asignarlo)</i></li>`);
                         }
@@ -11134,20 +11189,26 @@ const extraerOrderIdKzDeObjetoCentralOne = (coObj) => {
             ? `<div style="margin-top:6px; font-size:0.74rem; color:#00e5ff;">🛡️ <b>Protección WhatsApp Activa:</b> Se ignoraron <b>${ignoradosPortalDirectoCount}</b> pedido(s) comprados directamente en el portal de Central One (sin firma de Kem!Zone) para no tocar códigos de tus clientes de WhatsApp.</div>`
             : '';
 
+        const notaInyectadosCola = totalInyectadosEnColaActiva > 0
+            ? `<div style="margin-top:6px; font-size:0.76rem; color:#00e676;">⚡ <b>Entregas parciales sincronizadas:</b> Se inyectó <b>+${totalInyectadosEnColaActiva}</b> código(s) ya liberado(s) dentro de su orden en curso en tu Cola de Recargas.</div>`
+            : '';
+
         let summaryHtml = '';
         if (totalRescatados > 0 || totalReubicados > 0) {
             summaryHtml = `
                 <strong style="color:#00e676; display:block; margin-bottom:4px;">
-                    ✅ ¡Stock Propio sincronizado! (${totalRescatados} nuevo(s) de Kem!Zone rescatado(s)${totalReubicados > 0 ? `, ${totalReubicados} movido(s) a su plataforma correcta` : ''}):
+                    ✅ ¡Stock Propio sincronizado! (+${totalRescatados} nuevo(s) de Kem!Zone rescatado(s)${totalReubicados > 0 ? `, ${totalReubicados} movido(s) a su plataforma correcta` : ''}):
                 </strong>
                 <ul style="margin:0; padding-left:18px;">${desgloseRescatados.join('')}</ul>
                 ${sinTarjetaMatch.length > 0 ? `<div style="margin-top:6px; color:#ffb700;">⚠️ Códigos de tarjetas que aún no tienes creadas en la Bóveda:<ul style="margin:2px 0 0 0; padding-left:18px;">${sinTarjetaMatch.join('')}</ul></div>` : ''}
+                ${notaInyectadosCola}
                 ${notaProteccionPortal}
             `;
         } else if (sinTarjetaMatch.length > 0) {
             summaryHtml = `
                 <strong style="color:#ffb700; display:block; margin-bottom:4px;">⚠️ Se encontraron ${sinTarjetaMatch.length} código(s) sueltos de Kem!Zone, pero esa tarjeta aún no está agregada en tu Bóveda:</strong>
                 <ul style="margin:0; padding-left:18px;">${sinTarjetaMatch.join('')}</ul>
+                ${notaInyectadosCola}
                 ${notaProteccionPortal}
             `;
         } else {
@@ -11157,6 +11218,7 @@ const extraerOrderIdKzDeObjetoCentralOne = (coObj) => {
                     ${yaEntregadosCount > 0 ? ` • <b>${yaEntregadosCount}</b> ya entregados a clientes` : ''}
                     ${yaEnStockCount > 0 ? ` • <b>${yaEnStockCount}</b> ya en tu Stock Propio` : ''}.
                 </span>
+                ${notaInyectadosCola}
                 ${notaProteccionPortal}
             `;
         }
@@ -11164,6 +11226,7 @@ const extraerOrderIdKzDeObjetoCentralOne = (coObj) => {
         return {
             success: true,
             recoveredCount: totalRescatados + totalReubicados,
+            injectedInActiveQueueCount: totalInyectadosEnColaActiva,
             alreadyDeliveredCount: yaEntregadosCount,
             alreadyInStockCount: yaEnStockCount,
             ignoredPortalDirectCount: ignoradosPortalDirectoCount,
@@ -11194,7 +11257,6 @@ app.post('/api/admin/central-one/recover-loose-codes', verificarSoloAdmin, async
     return res.json(resultado);
 });
 
-// 🔄 Barrido automático en segundo plano: solo rescata órdenes con huella digital de Kem!Zone
 setTimeout(() => {
     if (process.env.CENTRAL_ONE_API_KEY) {
         ejecutarRescateYCorreccionCodigosSueltosCentralOne({ mode: 'AUTO_SCAN', isBackgroundAuto: true }).catch(() => {});
