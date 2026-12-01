@@ -5830,9 +5830,13 @@ app.get('/api/store/bootstrap', async (req, res) => {
     res.set('Surrogate-Control', 'no-store');
     try {
         const ahora = Date.now();
-        const forzarFresco = Boolean(req.query.nocache === '1' || req.query._t);
+        // Usa la caché en RAM durante 30s (se invalida en 0ms automáticamente apenas el Dueño o Staff guarda cualquier cambio)
+        const forzarRebuildAdmin = req.query.rebuild === '1';
 
-        if (!forzarFresco && _ramBootstrapPayload && (ahora - _ramBootstrapTs < 3000)) {
+        if (!forzarRebuildAdmin && _ramBootstrapPayload && (ahora - _ramBootstrapTs < 30000)) {
+            if (typeof _ramScheduleConfig !== 'undefined' && _ramScheduleConfig && _ramBootstrapPayload.settings) {
+                _ramBootstrapPayload.settings.scheduleConfig = _ramScheduleConfig;
+            }
             return res.json({
                 ..._ramBootstrapPayload,
                 serverTimestamp: ahora
@@ -5848,7 +5852,13 @@ app.get('/api/store/bootstrap', async (req, res) => {
                         centralOneCoverageCache: 0,
                         centralOneAlerts: 0,
                         processedWebhookIds: 0,
-                        flyersCanvaConfig: 0
+                        flyersCanvaConfig: 0,
+                        arbitrageBaseCards: 0,
+                        'flashOffers.backupPinVault': 0,
+                        'binanceAutoConfig.apiKey': 0,
+                        'binanceAutoConfig.apiSecret': 0,
+                        'binanceAutoConfig.usedTxIds': 0,
+                        'telegramConfig.botToken': 0
                     }
                 }
             ),
