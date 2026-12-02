@@ -5845,15 +5845,16 @@ app.get('/api/store/bootstrap', async (req, res) => {
     res.set('Surrogate-Control', 'no-store');
     try {
         const ahora = Date.now();
-        // Usa la caché en RAM durante 30s (se invalida en 0ms automáticamente apenas el Dueño o Staff guarda cualquier cambio)
-        const forzarRebuildAdmin = req.query.rebuild === '1';
+        // Si el cliente o el botón de reinicio pide rebuild=1 o nocache=1, lee fresco de MongoDB y actualiza la RAM
+        const forzarRebuild = req.query.rebuild === '1' || req.query.nocache === '1';
 
-        if (!forzarRebuildAdmin && _ramBootstrapPayload && (ahora - _ramBootstrapTs < 30000)) {
+        if (!forzarRebuild && _ramBootstrapPayload && (ahora - _ramBootstrapTs < 10000)) {
             if (typeof _ramScheduleConfig !== 'undefined' && _ramScheduleConfig && _ramBootstrapPayload.settings) {
                 _ramBootstrapPayload.settings.scheduleConfig = _ramScheduleConfig;
             }
             return res.json({
                 ..._ramBootstrapPayload,
+                forceReloadEpoch: _ramForceReloadEpoch,
                 serverTimestamp: ahora
             });
         }
@@ -5889,8 +5890,26 @@ app.get('/api/store/bootstrap', async (req, res) => {
             settings.scheduleConfig = _ramScheduleConfig;
         }
 
+        // Calcular firma real de precios y paquetes para que cualquier cambio de precio invalide cachés viejas en iPhone/PC
+        let sumaPreciosChecksum = 0;
+        (products || []).forEach((p, pIdx) => {
+            const listaAct = (p.useAltPricing && Array.isArray(p.altPackages) && p.altPackages.length > 0) ? p.altPackages : (p.packages || []);
+            sumaPreciosChecksum += (p.active !== false ? 100 : 0) + (p.useAltPricing ? 50 : 0) + (pIdx + 1);
+            listaAct.forEach(pk => {
+                sumaPreciosChecksum += (Number(pk.priceUSD) || 0) + (pk.inStock !== false ? 1 : 0) + (pk.providerInStock !== false ? 2 : 0);
+            });
+        });
+        (settings.flashOffers || []).forEach(of => {
+            if (of && of.active !== false) sumaPreciosChecksum += (Number(of.usd) || 0);
+        });
+
+        const catalogPriceSignature = `${(products || []).length}_${sumaPreciosChecksum.toFixed(2)}_${settings.exchangeRateVES || 0}_${settings.bcvRateVES || 0}_${_ramForceReloadEpoch}`;
+        settings.catalogPriceSignature = catalogPriceSignature;
+
         _ramBootstrapPayload = {
             success: true,
+            catalogPriceSignature,
+            forceReloadEpoch: _ramForceReloadEpoch,
             settings,
             products: products || [],
             paymentMethods: paymentMethods || []
