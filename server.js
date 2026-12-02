@@ -5845,52 +5845,129 @@ app.get('/api/store/bootstrap', async (req, res) => {
     res.set('Surrogate-Control', 'no-store');
     try {
         const ahora = Date.now();
-        // Si el cliente o el botón de reinicio pide rebuild=1 o nocache=1, lee fresco de MongoDB y actualiza la RAM
         const forzarRebuild = req.query.rebuild === '1' || req.query.nocache === '1';
+        const esModoLite = req.query.lite === '1';
 
-        if (!forzarRebuild && _ramBootstrapPayload && (ahora - _ramBootstrapTs < 10000)) {
+        const construirRespuestaBootstrap = (payloadBase) => {
+            if (!esModoLite) {
+                return {
+                    ...payloadBase,
+                    forceReloadEpoch: _ramForceReloadEpoch,
+                    serverTimestamp: ahora
+                };
+            }
+            const productosLigeros = (payloadBase.products || []).map(p => ({
+                ...p,
+                flyerImageUrl: (p.flyerImageUrl && String(p.flyerImageUrl).startsWith('data:')) ? '' : (p.flyerImageUrl || ''),
+                infoImageUrl: (p.infoImageUrl && String(p.infoImageUrl).startsWith('data:')) ? '' : (p.infoImageUrl || ''),
+                packages: (p.packages || []).map(pk => ({
+                    ...pk,
+                    imageUrl: (pk.imageUrl && String(pk.imageUrl).startsWith('data:')) ? '' : (pk.imageUrl || '')
+                })),
+                altPackages: (p.altPackages || []).map(pk => ({
+                    ...pk,
+                    imageUrl: (pk.imageUrl && String(pk.imageUrl).startsWith('data:')) ? '' : (pk.imageUrl || '')
+                }))
+            }));
+
+            return {
+                ...payloadBase,
+                isLiteBootstrap: true,
+                products: productosLigeros,
+                forceReloadEpoch: _ramForceReloadEpoch,
+                serverTimestamp: ahora
+            };
+        };
+
+        if (!forzarRebuild && _ramBootstrapPayload && Array.isArray(_ramBootstrapPayload.products) && _ramBootstrapPayload.products.length > 0 && (ahora - _ramBootstrapTs < 10000)) {
             if (typeof _ramScheduleConfig !== 'undefined' && _ramScheduleConfig && _ramBootstrapPayload.settings) {
                 _ramBootstrapPayload.settings.scheduleConfig = _ramScheduleConfig;
             }
-            return res.json({
-                ..._ramBootstrapPayload,
-                forceReloadEpoch: _ramForceReloadEpoch,
-                serverTimestamp: ahora
-            });
+            return res.json(construirRespuestaBootstrap(_ramBootstrapPayload));
         }
 
-        const [settingsRaw, products, paymentMethods] = await Promise.all([
-            StoreSettings.collection.findOne(
-                { key: 'main_settings' },
-                {
-                    projection: {
-                        centralOneCatalogCache: 0,
-                        centralOneCoverageCache: 0,
-                        centralOneAlerts: 0,
-                        processedWebhookIds: 0,
-                        flyersCanvaConfig: 0,
-                        arbitrageBaseCards: 0,
-                        'flashOffers.backupPinVault': 0,
-                        'binanceAutoConfig.apiKey': 0,
-                        'binanceAutoConfig.apiSecret': 0,
-                        'binanceAutoConfig.usedTxIds': 0,
-                        'telegramConfig.botToken': 0
-                    }
-                }
-            ),
+        // ⚡ Proyección directa en MongoDB: Si es Modo Lite o falla por memoria, excluye Base64 pesados desde la raíz en MongoDB
+        const selectCamposProductos = esModoLite
+            ? '-flyerImageUrl -infoImageUrl -packages.imageUrl -altPackages.imageUrl -packages.costUSD -packages.backupPinVault -packages.targetSchemaCache -altPackages.costUSD -altPackages.backupPinVault -altPackages.targetSchemaCache'
+            : '-packages.costUSD -packages.backupPinVault -packages.targetSchemaCache -altPackages.costUSD -altPackages.backupPinVault -altPackages.targetSchemaCache';
+
+        // 🚨 SIN .sort() EN MONGODB para jamás chocar con el límite de 32MB de RAM de MongoDB Atlas al ordenar documentos con fotos Base64
+        const [settingsRaw, productsCrudos, paymentMethods] = await Promise.all([
+            StoreSettings.findOne({ key: 'main_settings' })
+                .select('-centralOneCatalogCache -centralOneCoverageCache -centralOneAlerts -processedWebhookIds -flyersCanvaConfig')
+                .lean()
+                .catch(() => null),
             CatalogProduct.find()
-                .sort({ sortOrder: 1, createdAt: 1 })
-                .select('-packages.costUSD -packages.backupPinVault -packages.targetSchemaCache -altPackages.costUSD -altPackages.backupPinVault -altPackages.targetSchemaCache')
-                .lean(),
-            PaymentMethod.find({ active: true }).sort({ sortOrder: 1 }).lean()
+                .select(selectCamposProductos)
+                .lean()
+                .catch(async () => {
+                    // Respaldo ultra-ligero si algún documento individual es gigante
+                    return await CatalogProduct.find()
+                        .select('-flyerImageUrl -infoImageUrl -packages.imageUrl -altPackages.imageUrl -packages.costUSD -packages.backupPinVault -packages.targetSchemaCache -altPackages.costUSD -altPackages.backupPinVault -altPackages.targetSchemaCache')
+                        .lean()
+                        .catch(() => []);
+                }),
+            PaymentMethod.find({ active: true }).lean().catch(() => [])
         ]);
 
-        const settings = settingsRaw || { exchangeRateVES: 1012.00, bcvRateVES: 889.25, tokemValueUSD: 1.00, storeOpen: true };
+        // Ordenar en la memoria RAM de Node.js (0.01ms y sin límite de 32MB)
+        const products = (productsCrudos || []).sort((a, b) => {
+            const sA = Number(a.sortOrder !== undefined ? a.sortOrder : 999);
+            const sB = Number(b.sortOrder !== undefined ? b.sortOrder : 999);
+            if (sA !== sB) return sA - sB;
+            return new Date(a.createdAt || 0) - new Date(b.createdAt || 0);
+        });
+
+        (paymentMethods || []).sort((a, b) => (Number(a.sortOrder ?? 99)) - (Number(b.sortOrder ?? 99)));
+
+        const settings = settingsRaw ? { ...settingsRaw } : { exchangeRateVES: 1012.00, bcvRateVES: 889.25, tokemValueUSD: 1.00, storeOpen: true };
         if (typeof _ramScheduleConfig !== 'undefined' && _ramScheduleConfig) {
             settings.scheduleConfig = _ramScheduleConfig;
         }
 
-        // Calcular firma real de precios y paquetes para que cualquier cambio de precio invalide cachés viejas en iPhone/PC
+        // Limpiar llaves privadas antes de enviar al público
+        if (Array.isArray(settings.flashOffers)) {
+            settings.flashOffers = settings.flashOffers.map(of => {
+                const copia = { ...of };
+                delete copia.backupPinVault;
+                return copia;
+            });
+        }
+        if (settings.binanceAutoConfig && typeof settings.binanceAutoConfig === 'object') {
+            settings.binanceAutoConfig = {
+                enabled: settings.binanceAutoConfig.enabled !== false,
+                payId: settings.binanceAutoConfig.payId || '',
+                merchantName: settings.binanceAutoConfig.merchantName || '',
+                qrImageUrl: settings.binanceAutoConfig.qrImageUrl || ''
+            };
+        }
+        if (settings.telegramConfig) {
+            delete settings.telegramConfig;
+        }
+
+        // 🧠 Enviar arbitrageBaseCards a Staff y Clientes (enmascarando los códigos PIN privados pero conservando la cantidad exacta y costos para la Calculadora de Steam)
+        if (Array.isArray(settings.arbitrageBaseCards)) {
+            settings.arbitrageBaseCards = settings.arbitrageBaseCards.map(c => ({
+                cardId: c.cardId,
+                platformGroup: c.platformGroup || 'steam',
+                name: c.name,
+                centralOneProductId: c.centralOneProductId || '',
+                centralOneSku: c.centralOneSku || '',
+                faceValueOrigin: Number(c.faceValueOrigin || 0),
+                originCurrency: c.originCurrency || 'VND',
+                conversionRateToUSD: Number(c.conversionRateToUSD || 0),
+                effectiveClientUSD: Number(c.effectiveClientUSD || 0),
+                costUSD: Number(c.costUSD || 0),
+                minProfitUSD: Number(c.minProfitUSD || 0),
+                inStock: c.inStock !== false,
+                availableStock: c.availableStock !== undefined ? c.availableStock : null,
+                active: c.active !== false,
+                internalCodeStock: Array.isArray(c.internalCodeStock)
+                    ? c.internalCodeStock.map(() => 'STOCK_OK')
+                    : []
+            }));
+        }
+
         let sumaPreciosChecksum = 0;
         (products || []).forEach((p, pIdx) => {
             const listaAct = (p.useAltPricing && Array.isArray(p.altPackages) && p.altPackages.length > 0) ? p.altPackages : (p.packages || []);
@@ -5902,11 +5979,16 @@ app.get('/api/store/bootstrap', async (req, res) => {
         (settings.flashOffers || []).forEach(of => {
             if (of && of.active !== false) sumaPreciosChecksum += (Number(of.usd) || 0);
         });
+        (settings.arbitrageBaseCards || []).forEach(c => {
+            if (c && c.active !== false) {
+                sumaPreciosChecksum += (Number(c.costUSD) || 0) + (Number(c.effectiveClientUSD) || 0) + (c.inStock !== false ? 1 : 0);
+            }
+        });
 
-        const catalogPriceSignature = `${(products || []).length}_${sumaPreciosChecksum.toFixed(2)}_${settings.exchangeRateVES || 0}_${settings.bcvRateVES || 0}_${_ramForceReloadEpoch}`;
+        const catalogPriceSignature = `${(products || []).length}_${sumaPreciosChecksum.toFixed(4)}_${settings.exchangeRateVES || 0}_${settings.bcvRateVES || 0}_${_ramForceReloadEpoch}`;
         settings.catalogPriceSignature = catalogPriceSignature;
 
-        _ramBootstrapPayload = {
+        const payloadConstruido = {
             success: true,
             catalogPriceSignature,
             forceReloadEpoch: _ramForceReloadEpoch,
@@ -5914,13 +5996,16 @@ app.get('/api/store/bootstrap', async (req, res) => {
             products: products || [],
             paymentMethods: paymentMethods || []
         };
-        _ramBootstrapTs = ahora;
 
-        return res.json({
-            ..._ramBootstrapPayload,
-            serverTimestamp: ahora
-        });
+        // Solo guardar en caché global de servidor si vino con las imágenes completas (no Lite)
+        if (!esModoLite && products.length > 0) {
+            _ramBootstrapPayload = payloadConstruido;
+            _ramBootstrapTs = ahora;
+        }
+
+        return res.json(construirRespuestaBootstrap(payloadConstruido));
     } catch (error) {
+        console.error('Error en /api/store/bootstrap:', error);
         return res.status(500).json({ error: 'Error cargando catálogo de la tienda.' });
     }
 });
