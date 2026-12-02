@@ -5838,6 +5838,400 @@ app.use((req, res, next) => {
     next();
 });
 
+// =================================================================
+// 🖼️ MOTOR CDN EN RAM + MONGODB PARA IMÁGENES (REDUCE BOOTSTRAP DE ~5MB A ~4KB)
+// =================================================================
+const MediaAssetSchema = new mongoose.Schema({
+    hash: { type: String, required: true, unique: true, index: true },
+    mimeType: { type: String, default: 'image/webp' },
+    dataUrl: { type: String, required: true }
+}, { timestamps: true });
+const MediaAsset = mongoose.model('MediaAsset', MediaAssetSchema, 'kz_media_assets');
+
+const _ramMediaAssetsMap = new Map(); // hash -> { mimeType, buffer }
+
+function obtenerUrlBasePublicaServidor(req = null) {
+    if (process.env.PUBLIC_BACKEND_URL) {
+        return String(process.env.PUBLIC_BACKEND_URL).replace(/\/+$/, '');
+    }
+    if (req && req.get && req.get('host')) {
+        const proto = (req.headers['x-forwarded-proto'] || req.protocol || 'https').split(',')[0].trim();
+        return `${proto}://${req.get('host')}`;
+    }
+    return 'https://sorteos-kemzone-production.up.railway.app';
+}
+
+function registrarDataUrlEnRamYDevolverHash(dataUrl) {
+    if (!dataUrl || typeof dataUrl !== 'string' || !dataUrl.startsWith('data:image/')) {
+        return null;
+    }
+    const match = dataUrl.match(/^data:(image\/[a-zA-Z0-9.+-]+);base64,(.+)$/);
+    if (!match) return null;
+
+    const mimeType = match[1];
+    const base64Raw = match[2];
+    const ext = mimeType.includes('png') ? 'png' : (mimeType.includes('jpeg') || mimeType.includes('jpg') ? 'jpg' : (mimeType.includes('gif') ? 'gif' : 'webp'));
+    const hash = 'kz_' + crypto.createHash('md5').update(base64Raw).digest('hex').slice(0, 22) + '.' + ext;
+
+    if (!_ramMediaAssetsMap.has(hash)) {
+        const buffer = Buffer.from(base64Raw, 'base64');
+        _ramMediaAssetsMap.set(hash, { mimeType, buffer });
+        MediaAsset.collection.updateOne(
+            { hash },
+            { $set: { hash, mimeType, dataUrl, updatedAt: new Date() } },
+            { upsert: true }
+        ).catch(() => {});
+    }
+    return hash;
+}
+
+function convertirCampoImagenACdnUrl(valorImg, baseUrl) {
+    if (!valorImg || typeof valorImg !== 'string') return '';
+    const limpio = valorImg.trim();
+    if (!limpio.startsWith('data:image/')) return limpio;
+    const hash = registrarDataUrlEnRamYDevolverHash(limpio);
+    if (!hash) return limpio;
+    return `${baseUrl}/api/img/${hash}`;
+}
+
+// Endpoint Público de Imágenes Binarias con Caché de 1 Año en el Navegador (0.1ms desde RAM)
+app.get('/api/img/:hash', async (req, res) => {
+    try {
+        const hash = String(req.params.hash || '').trim();
+        if (!hash) return res.status(404).end();
+
+        let asset = _ramMediaAssetsMap.get(hash);
+        if (!asset) {
+            const doc = await MediaAsset.collection.findOne({ hash });
+            if (doc && doc.dataUrl) {
+                const match = String(doc.dataUrl).match(/^data:(image\/[a-zA-Z0-9.+-]+);base64,(.+)$/);
+                if (match) {
+                    asset = {
+                        mimeType: match[1],
+                        buffer: Buffer.from(match[2], 'base64')
+                    };
+                    _ramMediaAssetsMap.set(hash, asset);
+                }
+            }
+        }
+
+        if (!asset || !asset.buffer) {
+            return res.redirect('https://cdn.shopify.com/s/files/1/0763/0382/7175/files/logogorra.png?v=1793198943');
+        }
+
+        res.set('Content-Type', asset.mimeType || 'image/webp');
+        res.set('Access-Control-Allow-Origin', '*');
+        res.set('Cache-Control', 'public, max-age=31536000, immutable');
+        return res.send(asset.buffer);
+    } catch (e) {
+        return res.status(500).end();
+    }
+});
+
+// Interceptar guardados del Dueño para convertir automáticamente cualquier foto nueva Base64 en URL ligera /api/img/... antes de guardar en MongoDB
+app.use(['/api/admin/product/save', '/api/admin/settings', '/api/admin/binance-pay/config'], (req, res, next) => {
+    try {
+        if (req.method === 'POST' && req.body && typeof req.body === 'object') {
+            const baseUrl = obtenerUrlBasePublicaServidor(req);
+            const b = req.body;
+
+            if (b.cardImageUrl) b.cardImageUrl = convertirCampoImagenACdnUrl(b.cardImageUrl, baseUrl);
+            if (b.flyerImageUrl) b.flyerImageUrl = convertirCampoImagenACdnUrl(b.flyerImageUrl, baseUrl);
+            if (b.infoImageUrl) b.infoImageUrl = convertirCampoImagenACdnUrl(b.infoImageUrl, baseUrl);
+            if (b.qrImageUrl) b.qrImageUrl = convertirCampoImagenACdnUrl(b.qrImageUrl, baseUrl);
+
+            if (Array.isArray(b.packages)) {
+                b.packages.forEach(pk => {
+                    if (pk && pk.imageUrl) pk.imageUrl = convertirCampoImagenACdnUrl(pk.imageUrl, baseUrl);
+                });
+            }
+            if (Array.isArray(b.altPackages)) {
+                b.altPackages.forEach(pk => {
+                    if (pk && pk.imageUrl) pk.imageUrl = convertirCampoImagenACdnUrl(pk.imageUrl, baseUrl);
+                });
+            }
+            if (b.heroConfig && b.heroConfig.mascotUrl) {
+                b.heroConfig.mascotUrl = convertirCampoImagenACdnUrl(b.heroConfig.mascotUrl, baseUrl);
+            }
+            if (Array.isArray(b.flashOffers)) {
+                b.flashOffers.forEach(of => {
+                    if (!of) return;
+                    if (of.img) of.img = convertirCampoImagenACdnUrl(of.img, baseUrl);
+                    if (of.pkgIconUrl) of.pkgIconUrl = convertirCampoImagenACdnUrl(of.pkgIconUrl, baseUrl);
+                });
+            }
+            if (b.steamCalculatorConfig && typeof b.steamCalculatorConfig === 'object') {
+                const sc = b.steamCalculatorConfig;
+                if (sc.heroBannerUrl) sc.heroBannerUrl = convertirCampoImagenACdnUrl(sc.heroBannerUrl, baseUrl);
+                if (sc.cardThumbUrl) sc.cardThumbUrl = convertirCampoImagenACdnUrl(sc.cardThumbUrl, baseUrl);
+                if (sc.menuIconImgUrl) sc.menuIconImgUrl = convertirCampoImagenACdnUrl(sc.menuIconImgUrl, baseUrl);
+            }
+        }
+    } catch (e) {}
+    next();
+});
+
+// Migra todas las fotos Base64 actuales en MongoDB a URLs CDN ligeras y pre-calienta la RAM al arrancar
+async function optimizarYMigrarImagenesCatalogoEnMongoDB() {
+    try {
+        const baseUrl = obtenerUrlBasePublicaServidor(null);
+
+        // 1. Cargar assets existentes a RAM
+        const assetsGuardados = await MediaAsset.collection.find({}).toArray().catch(() => []);
+        assetsGuardados.forEach(doc => {
+            if (doc && doc.hash && doc.dataUrl && !_ramMediaAssetsMap.has(doc.hash)) {
+                const m = String(doc.dataUrl).match(/^data:(image\/[a-zA-Z0-9.+-]+);base64,(.+)$/);
+                if (m) {
+                    _ramMediaAssetsMap.set(doc.hash, {
+                        mimeType: m[1],
+                        buffer: Buffer.from(m[2], 'base64')
+                    });
+                }
+            }
+        });
+
+        // 2. Migrar imágenes Base64 en catalog_products para que pesen solo pocos KB en MongoDB
+        const prods = await CatalogProduct.collection.find({}).toArray().catch(() => []);
+        let prodsMigrados = 0;
+
+        for (const p of prods) {
+            let mod = false;
+            ['cardImageUrl', 'flyerImageUrl', 'infoImageUrl'].forEach(k => {
+                if (p[k] && String(p[k]).startsWith('data:image/')) {
+                    p[k] = convertirCampoImagenACdnUrl(p[k], baseUrl);
+                    mod = true;
+                }
+            });
+            ['packages', 'altPackages'].forEach(listKey => {
+                if (Array.isArray(p[listKey])) {
+                    p[listKey].forEach(pk => {
+                        if (pk && pk.imageUrl && String(pk.imageUrl).startsWith('data:image/')) {
+                            pk.imageUrl = convertirCampoImagenACdnUrl(pk.imageUrl, baseUrl);
+                            mod = true;
+                        }
+                    });
+                }
+            });
+
+            if (mod) {
+                prodsMigrados++;
+                await CatalogProduct.collection.updateOne(
+                    { _id: p._id },
+                    {
+                        $set: {
+                            cardImageUrl: p.cardImageUrl || '',
+                            flyerImageUrl: p.flyerImageUrl || '',
+                            infoImageUrl: p.infoImageUrl || '',
+                            packages: p.packages || [],
+                            altPackages: p.altPackages || []
+                        }
+                    }
+                ).catch(() => {});
+            }
+        }
+
+        // 3. Migrar imágenes Base64 en store_settings
+        const st = await StoreSettings.collection.findOne({ key: 'main_settings' }).catch(() => null);
+        if (st) {
+            let stMod = false;
+            const updateFields = {};
+
+            if (st.heroConfig && st.heroConfig.mascotUrl && String(st.heroConfig.mascotUrl).startsWith('data:image/')) {
+                st.heroConfig.mascotUrl = convertirCampoImagenACdnUrl(st.heroConfig.mascotUrl, baseUrl);
+                updateFields.heroConfig = st.heroConfig;
+                stMod = true;
+            }
+            if (Array.isArray(st.flashOffers)) {
+                let flMod = false;
+                st.flashOffers.forEach(of => {
+                    if (!of) return;
+                    if (of.img && String(of.img).startsWith('data:image/')) {
+                        of.img = convertirCampoImagenACdnUrl(of.img, baseUrl);
+                        flMod = true;
+                    }
+                    if (of.pkgIconUrl && String(of.pkgIconUrl).startsWith('data:image/')) {
+                        of.pkgIconUrl = convertirCampoImagenACdnUrl(of.pkgIconUrl, baseUrl);
+                        flMod = true;
+                    }
+                });
+                if (flMod) {
+                    updateFields.flashOffers = st.flashOffers;
+                    stMod = true;
+                }
+            }
+            if (st.steamCalculatorConfig && typeof st.steamCalculatorConfig === 'object') {
+                let scMod = false;
+                ['heroBannerUrl', 'cardThumbUrl', 'menuIconImgUrl'].forEach(k => {
+                    if (st.steamCalculatorConfig[k] && String(st.steamCalculatorConfig[k]).startsWith('data:image/')) {
+                        st.steamCalculatorConfig[k] = convertirCampoImagenACdnUrl(st.steamCalculatorConfig[k], baseUrl);
+                        scMod = true;
+                    }
+                });
+                if (scMod) {
+                    updateFields.steamCalculatorConfig = st.steamCalculatorConfig;
+                    stMod = true;
+                }
+            }
+            if (st.binanceAutoConfig && st.binanceAutoConfig.qrImageUrl && String(st.binanceAutoConfig.qrImageUrl).startsWith('data:image/')) {
+                st.binanceAutoConfig.qrImageUrl = convertirCampoImagenACdnUrl(st.binanceAutoConfig.qrImageUrl, baseUrl);
+                updateFields.binanceAutoConfig = st.binanceAutoConfig;
+                stMod = true;
+            }
+
+            if (stMod) {
+                await StoreSettings.collection.updateOne({ key: 'main_settings' }, { $set: updateFields }).catch(() => {});
+            }
+        }
+
+        if (prodsMigrados > 0) {
+            _ramBootstrapPayload = null;
+            _ramBootstrapTs = 0;
+            console.log(`⚡ [CDN Optimizer] ${prodsMigrados} productos optimizados a enlaces CDN en RAM.`);
+        }
+    } catch (e) {
+        console.error('Aviso en optimizarYMigrarImagenesCatalogoEnMongoDB:', e.message);
+    }
+}
+
+async function construirYGuardarBootstrapEnRAM(req = null) {
+    const ahora = Date.now();
+    const baseUrl = obtenerUrlBasePublicaServidor(req);
+
+    const [settingsRaw, productsCrudos, paymentMethods] = await Promise.all([
+        StoreSettings.findOne({ key: 'main_settings' })
+            .select('-centralOneCatalogCache -centralOneCoverageCache -centralOneAlerts -processedWebhookIds -flyersCanvaConfig')
+            .lean()
+            .catch(() => null),
+        CatalogProduct.find()
+            .select('-packages.costUSD -packages.backupPinVault -packages.targetSchemaCache -altPackages.costUSD -altPackages.backupPinVault -altPackages.targetSchemaCache')
+            .lean()
+            .catch(() => []),
+        PaymentMethod.find({ active: true }).lean().catch(() => [])
+    ]);
+
+    // Ordenar en RAM de Node.js (0.01ms, sin límite de 32MB de MongoDB) y convertir cualquier Base64 restante a URL CDN
+    const products = (productsCrudos || []).map(p => {
+        const mapPaqs = (arr) => (arr || []).map(pk => ({
+            ...pk,
+            imageUrl: pk.imageUrl ? convertirCampoImagenACdnUrl(pk.imageUrl, baseUrl) : ''
+        }));
+        return {
+            ...p,
+            cardImageUrl: p.cardImageUrl ? convertirCampoImagenACdnUrl(p.cardImageUrl, baseUrl) : '',
+            flyerImageUrl: p.flyerImageUrl ? convertirCampoImagenACdnUrl(p.flyerImageUrl, baseUrl) : '',
+            infoImageUrl: p.infoImageUrl ? convertirCampoImagenACdnUrl(p.infoImageUrl, baseUrl) : '',
+            packages: mapPaqs(p.packages),
+            altPackages: mapPaqs(p.altPackages)
+        };
+    }).sort((a, b) => {
+        const sA = Number(a.sortOrder !== undefined ? a.sortOrder : 999);
+        const sB = Number(b.sortOrder !== undefined ? b.sortOrder : 999);
+        if (sA !== sB) return sA - sB;
+        return new Date(a.createdAt || 0) - new Date(b.createdAt || 0);
+    });
+
+    (paymentMethods || []).sort((a, b) => (Number(a.sortOrder ?? 99)) - (Number(b.sortOrder ?? 99)));
+
+    const settings = settingsRaw ? { ...settingsRaw } : { exchangeRateVES: 1012.00, bcvRateVES: 889.25, tokemValueUSD: 1.00, storeOpen: true };
+    if (typeof _ramScheduleConfig !== 'undefined' && _ramScheduleConfig) {
+        settings.scheduleConfig = _ramScheduleConfig;
+    }
+
+    if (settings.heroConfig && settings.heroConfig.mascotUrl) {
+        settings.heroConfig.mascotUrl = convertirCampoImagenACdnUrl(settings.heroConfig.mascotUrl, baseUrl);
+    }
+    if (Array.isArray(settings.flashOffers)) {
+        settings.flashOffers = settings.flashOffers.map(of => {
+            const copia = { ...of };
+            delete copia.backupPinVault;
+            if (copia.img) copia.img = convertirCampoImagenACdnUrl(copia.img, baseUrl);
+            if (copia.pkgIconUrl) copia.pkgIconUrl = convertirCampoImagenACdnUrl(copia.pkgIconUrl, baseUrl);
+            return copia;
+        });
+    }
+    if (settings.steamCalculatorConfig && typeof settings.steamCalculatorConfig === 'object') {
+        ['heroBannerUrl', 'cardThumbUrl', 'menuIconImgUrl'].forEach(k => {
+            if (settings.steamCalculatorConfig[k]) {
+                settings.steamCalculatorConfig[k] = convertirCampoImagenACdnUrl(settings.steamCalculatorConfig[k], baseUrl);
+            }
+        });
+    }
+    if (settings.binanceAutoConfig && typeof settings.binanceAutoConfig === 'object') {
+        settings.binanceAutoConfig = {
+            enabled: settings.binanceAutoConfig.enabled !== false,
+            payId: settings.binanceAutoConfig.payId || '',
+            merchantName: settings.binanceAutoConfig.merchantName || '',
+            qrImageUrl: settings.binanceAutoConfig.qrImageUrl ? convertirCampoImagenACdnUrl(settings.binanceAutoConfig.qrImageUrl, baseUrl) : ''
+        };
+    }
+    if (settings.telegramConfig) {
+        delete settings.telegramConfig;
+    }
+
+    if (Array.isArray(settings.arbitrageBaseCards)) {
+        settings.arbitrageBaseCards = settings.arbitrageBaseCards.map(c => ({
+            cardId: c.cardId,
+            platformGroup: c.platformGroup || 'steam',
+            name: c.name,
+            centralOneProductId: c.centralOneProductId || '',
+            centralOneSku: c.centralOneSku || '',
+            faceValueOrigin: Number(c.faceValueOrigin || 0),
+            originCurrency: c.originCurrency || 'VND',
+            conversionRateToUSD: Number(c.conversionRateToUSD || 0),
+            effectiveClientUSD: Number(c.effectiveClientUSD || 0),
+            costUSD: Number(c.costUSD || 0),
+            minProfitUSD: Number(c.minProfitUSD || 0),
+            inStock: c.inStock !== false,
+            availableStock: c.availableStock !== undefined ? c.availableStock : null,
+            active: c.active !== false,
+            internalCodeStock: Array.isArray(c.internalCodeStock)
+                ? c.internalCodeStock.map(() => 'STOCK_OK')
+                : []
+        }));
+    }
+
+    let sumaPreciosChecksum = 0;
+    (products || []).forEach((p, pIdx) => {
+        const listaAct = (p.useAltPricing && Array.isArray(p.altPackages) && p.altPackages.length > 0) ? p.altPackages : (p.packages || []);
+        sumaPreciosChecksum += (p.active !== false ? 100 : 0) + (p.useAltPricing ? 50 : 0) + (pIdx + 1);
+        listaAct.forEach(pk => {
+            sumaPreciosChecksum += (Number(pk.priceUSD) || 0) + (pk.inStock !== false ? 1 : 0) + (pk.providerInStock !== false ? 2 : 0);
+        });
+    });
+    (settings.flashOffers || []).forEach(of => {
+        if (of && of.active !== false) sumaPreciosChecksum += (Number(of.usd) || 0);
+    });
+    (settings.arbitrageBaseCards || []).forEach(c => {
+        if (c && c.active !== false) {
+            sumaPreciosChecksum += (Number(c.costUSD) || 0) + (Number(c.effectiveClientUSD) || 0) + (c.inStock !== false ? 1 : 0);
+        }
+    });
+
+    const catalogPriceSignature = `${(products || []).length}_${sumaPreciosChecksum.toFixed(4)}_${settings.exchangeRateVES || 0}_${settings.bcvRateVES || 0}_${_ramForceReloadEpoch}`;
+    settings.catalogPriceSignature = catalogPriceSignature;
+
+    const payloadConstruido = {
+        success: true,
+        catalogPriceSignature,
+        forceReloadEpoch: _ramForceReloadEpoch,
+        settings,
+        products: products || [],
+        paymentMethods: paymentMethods || []
+    };
+
+    if (products.length > 0) {
+        _ramBootstrapPayload = payloadConstruido;
+        _ramBootstrapTs = ahora;
+    }
+    return payloadConstruido;
+}
+
+// Pre-calentar CDN de Imágenes y Catálogo en RAM al iniciar el servidor
+setTimeout(async () => {
+    await optimizarYMigrarImagenesCatalogoEnMongoDB();
+    await construirYGuardarBootstrapEnRAM(null);
+}, 2200);
+
 app.get('/api/store/bootstrap', async (req, res) => {
     res.set('Cache-Control', 'no-store, no-cache, must-revalidate, proxy-revalidate, max-age=0');
     res.set('Pragma', 'no-cache');
@@ -5845,167 +6239,35 @@ app.get('/api/store/bootstrap', async (req, res) => {
     res.set('Surrogate-Control', 'no-store');
     try {
         const ahora = Date.now();
-        const forzarRebuild = req.query.rebuild === '1' || req.query.nocache === '1';
-        const esModoLite = req.query.lite === '1';
+        // Solo reconstruye desde MongoDB si se pide explícitamente rebuild=1 o si la caché en RAM fue invalidada por un cambio del Dueño
+        const forzarRebuild = req.query.rebuild === '1';
 
-        const construirRespuestaBootstrap = (payloadBase) => {
-            if (!esModoLite) {
-                return {
-                    ...payloadBase,
-                    forceReloadEpoch: _ramForceReloadEpoch,
-                    serverTimestamp: ahora
-                };
-            }
-            const productosLigeros = (payloadBase.products || []).map(p => ({
-                ...p,
-                flyerImageUrl: (p.flyerImageUrl && String(p.flyerImageUrl).startsWith('data:')) ? '' : (p.flyerImageUrl || ''),
-                infoImageUrl: (p.infoImageUrl && String(p.infoImageUrl).startsWith('data:')) ? '' : (p.infoImageUrl || ''),
-                packages: (p.packages || []).map(pk => ({
-                    ...pk,
-                    imageUrl: (pk.imageUrl && String(pk.imageUrl).startsWith('data:')) ? '' : (pk.imageUrl || '')
-                })),
-                altPackages: (p.altPackages || []).map(pk => ({
-                    ...pk,
-                    imageUrl: (pk.imageUrl && String(pk.imageUrl).startsWith('data:')) ? '' : (pk.imageUrl || '')
-                }))
-            }));
-
-            return {
-                ...payloadBase,
-                isLiteBootstrap: true,
-                products: productosLigeros,
-                forceReloadEpoch: _ramForceReloadEpoch,
-                serverTimestamp: ahora
-            };
-        };
-
-        if (!forzarRebuild && _ramBootstrapPayload && Array.isArray(_ramBootstrapPayload.products) && _ramBootstrapPayload.products.length > 0 && (ahora - _ramBootstrapTs < 10000)) {
+        if (!forzarRebuild && _ramBootstrapPayload && Array.isArray(_ramBootstrapPayload.products) && _ramBootstrapPayload.products.length > 0 && (ahora - _ramBootstrapTs < 300000)) {
             if (typeof _ramScheduleConfig !== 'undefined' && _ramScheduleConfig && _ramBootstrapPayload.settings) {
                 _ramBootstrapPayload.settings.scheduleConfig = _ramScheduleConfig;
             }
-            return res.json(construirRespuestaBootstrap(_ramBootstrapPayload));
-        }
-
-        // ⚡ Proyección directa en MongoDB: Si es Modo Lite o falla por memoria, excluye Base64 pesados desde la raíz en MongoDB
-        const selectCamposProductos = esModoLite
-            ? '-flyerImageUrl -infoImageUrl -packages.imageUrl -altPackages.imageUrl -packages.costUSD -packages.backupPinVault -packages.targetSchemaCache -altPackages.costUSD -altPackages.backupPinVault -altPackages.targetSchemaCache'
-            : '-packages.costUSD -packages.backupPinVault -packages.targetSchemaCache -altPackages.costUSD -altPackages.backupPinVault -altPackages.targetSchemaCache';
-
-        // 🚨 SIN .sort() EN MONGODB para jamás chocar con el límite de 32MB de RAM de MongoDB Atlas al ordenar documentos con fotos Base64
-        const [settingsRaw, productsCrudos, paymentMethods] = await Promise.all([
-            StoreSettings.findOne({ key: 'main_settings' })
-                .select('-centralOneCatalogCache -centralOneCoverageCache -centralOneAlerts -processedWebhookIds -flyersCanvaConfig')
-                .lean()
-                .catch(() => null),
-            CatalogProduct.find()
-                .select(selectCamposProductos)
-                .lean()
-                .catch(async () => {
-                    // Respaldo ultra-ligero si algún documento individual es gigante
-                    return await CatalogProduct.find()
-                        .select('-flyerImageUrl -infoImageUrl -packages.imageUrl -altPackages.imageUrl -packages.costUSD -packages.backupPinVault -packages.targetSchemaCache -altPackages.costUSD -altPackages.backupPinVault -altPackages.targetSchemaCache')
-                        .lean()
-                        .catch(() => []);
-                }),
-            PaymentMethod.find({ active: true }).lean().catch(() => [])
-        ]);
-
-        // Ordenar en la memoria RAM de Node.js (0.01ms y sin límite de 32MB)
-        const products = (productsCrudos || []).sort((a, b) => {
-            const sA = Number(a.sortOrder !== undefined ? a.sortOrder : 999);
-            const sB = Number(b.sortOrder !== undefined ? b.sortOrder : 999);
-            if (sA !== sB) return sA - sB;
-            return new Date(a.createdAt || 0) - new Date(b.createdAt || 0);
-        });
-
-        (paymentMethods || []).sort((a, b) => (Number(a.sortOrder ?? 99)) - (Number(b.sortOrder ?? 99)));
-
-        const settings = settingsRaw ? { ...settingsRaw } : { exchangeRateVES: 1012.00, bcvRateVES: 889.25, tokemValueUSD: 1.00, storeOpen: true };
-        if (typeof _ramScheduleConfig !== 'undefined' && _ramScheduleConfig) {
-            settings.scheduleConfig = _ramScheduleConfig;
-        }
-
-        // Limpiar llaves privadas antes de enviar al público
-        if (Array.isArray(settings.flashOffers)) {
-            settings.flashOffers = settings.flashOffers.map(of => {
-                const copia = { ...of };
-                delete copia.backupPinVault;
-                return copia;
+            return res.json({
+                ..._ramBootstrapPayload,
+                forceReloadEpoch: _ramForceReloadEpoch,
+                serverTimestamp: ahora
             });
         }
-        if (settings.binanceAutoConfig && typeof settings.binanceAutoConfig === 'object') {
-            settings.binanceAutoConfig = {
-                enabled: settings.binanceAutoConfig.enabled !== false,
-                payId: settings.binanceAutoConfig.payId || '',
-                merchantName: settings.binanceAutoConfig.merchantName || '',
-                qrImageUrl: settings.binanceAutoConfig.qrImageUrl || ''
-            };
-        }
-        if (settings.telegramConfig) {
-            delete settings.telegramConfig;
-        }
 
-        // 🧠 Enviar arbitrageBaseCards a Staff y Clientes (enmascarando los códigos PIN privados pero conservando la cantidad exacta y costos para la Calculadora de Steam)
-        if (Array.isArray(settings.arbitrageBaseCards)) {
-            settings.arbitrageBaseCards = settings.arbitrageBaseCards.map(c => ({
-                cardId: c.cardId,
-                platformGroup: c.platformGroup || 'steam',
-                name: c.name,
-                centralOneProductId: c.centralOneProductId || '',
-                centralOneSku: c.centralOneSku || '',
-                faceValueOrigin: Number(c.faceValueOrigin || 0),
-                originCurrency: c.originCurrency || 'VND',
-                conversionRateToUSD: Number(c.conversionRateToUSD || 0),
-                effectiveClientUSD: Number(c.effectiveClientUSD || 0),
-                costUSD: Number(c.costUSD || 0),
-                minProfitUSD: Number(c.minProfitUSD || 0),
-                inStock: c.inStock !== false,
-                availableStock: c.availableStock !== undefined ? c.availableStock : null,
-                active: c.active !== false,
-                internalCodeStock: Array.isArray(c.internalCodeStock)
-                    ? c.internalCodeStock.map(() => 'STOCK_OK')
-                    : []
-            }));
-        }
-
-        let sumaPreciosChecksum = 0;
-        (products || []).forEach((p, pIdx) => {
-            const listaAct = (p.useAltPricing && Array.isArray(p.altPackages) && p.altPackages.length > 0) ? p.altPackages : (p.packages || []);
-            sumaPreciosChecksum += (p.active !== false ? 100 : 0) + (p.useAltPricing ? 50 : 0) + (pIdx + 1);
-            listaAct.forEach(pk => {
-                sumaPreciosChecksum += (Number(pk.priceUSD) || 0) + (pk.inStock !== false ? 1 : 0) + (pk.providerInStock !== false ? 2 : 0);
-            });
-        });
-        (settings.flashOffers || []).forEach(of => {
-            if (of && of.active !== false) sumaPreciosChecksum += (Number(of.usd) || 0);
-        });
-        (settings.arbitrageBaseCards || []).forEach(c => {
-            if (c && c.active !== false) {
-                sumaPreciosChecksum += (Number(c.costUSD) || 0) + (Number(c.effectiveClientUSD) || 0) + (c.inStock !== false ? 1 : 0);
-            }
-        });
-
-        const catalogPriceSignature = `${(products || []).length}_${sumaPreciosChecksum.toFixed(4)}_${settings.exchangeRateVES || 0}_${settings.bcvRateVES || 0}_${_ramForceReloadEpoch}`;
-        settings.catalogPriceSignature = catalogPriceSignature;
-
-        const payloadConstruido = {
-            success: true,
-            catalogPriceSignature,
+        const payloadFresco = await construirYGuardarBootstrapEnRAM(req);
+        return res.json({
+            ...payloadFresco,
             forceReloadEpoch: _ramForceReloadEpoch,
-            settings,
-            products: products || [],
-            paymentMethods: paymentMethods || []
-        };
-
-        // Solo guardar en caché global de servidor si vino con las imágenes completas (no Lite)
-        if (!esModoLite && products.length > 0) {
-            _ramBootstrapPayload = payloadConstruido;
-            _ramBootstrapTs = ahora;
-        }
-
-        return res.json(construirRespuestaBootstrap(payloadConstruido));
+            serverTimestamp: ahora
+        });
     } catch (error) {
         console.error('Error en /api/store/bootstrap:', error);
+        if (_ramBootstrapPayload) {
+            return res.json({
+                ..._ramBootstrapPayload,
+                forceReloadEpoch: _ramForceReloadEpoch,
+                serverTimestamp: Date.now()
+            });
+        }
         return res.status(500).json({ error: 'Error cargando catálogo de la tienda.' });
     }
 });
