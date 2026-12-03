@@ -4179,21 +4179,22 @@ app.post('/api/orders/delay-choice', cors(), express.json(), async (req, res) =>
             return res.json({ success: true, order: orden, message: 'Tu pedido ya fue entregado.' });
         }
 
-        // 🔒 CANDADO DE 1 HORA EN EL SERVIDOR: Verificar cuánto tiempo real ha transcurrido en el reloj del servidor
+// 🔒 CANDADO DE 1 HORA EN EL SERVIDOR: Sincronizado con el Horario Operativo Dinámico de "Verificador y Turno"
         const DURACION_CICLO_1_HORA_MS = 60 * 60 * 1000; // 60 minutos reales
         const ahoraServidorMs = Date.now();
+        const infoHorarioActual = typeof calcularEstadoHorarioVenezuelaServer === 'function'
+            ? calcularEstadoHorarioVenezuelaServer(_ramScheduleConfig)
+            : null;
+
         const offsetVzlaMs = 4 * 60 * 60 * 1000;
         const ahoraVzla = new Date(ahoraServidorMs - offsetVzlaMs);
-        const aperturaHoy11amUtcMs = Date.UTC(
-            ahoraVzla.getUTCFullYear(),
-            ahoraVzla.getUTCMonth(),
-            ahoraVzla.getUTCDate(),
-            15, 0, 0, 0
-        );
+        const aperturaHoyUtcMs = (infoHorarioActual && Number(infoHorarioActual.aperturaHoyUtcMs) > 0)
+            ? Number(infoHorarioActual.aperturaHoyUtcMs)
+            : Date.UTC(ahoraVzla.getUTCFullYear(), ahoraVzla.getUTCMonth(), ahoraVzla.getUTCDate(), 15, 0, 0, 0);
 
         let inicioCicloMs = new Date(orden.timerStartedAt || orden.fecha || ahoraServidorMs).getTime();
-        if ((Number(orden.waitCyclesCount) || 0) === 0 && inicioCicloMs < aperturaHoy11amUtcMs && ahoraServidorMs >= aperturaHoy11amUtcMs) {
-            inicioCicloMs = aperturaHoy11amUtcMs;
+        if ((Number(orden.waitCyclesCount) || 0) === 0 && (!infoHorarioActual || infoHorarioActual.mode !== 'FORCE_OPEN') && inicioCicloMs < aperturaHoyUtcMs && ahoraServidorMs >= aperturaHoyUtcMs) {
+            inicioCicloMs = aperturaHoyUtcMs;
         }
 
         const transcurridoRealServidorMs = Math.max(0, ahoraServidorMs - inicioCicloMs);
@@ -7051,28 +7052,18 @@ app.post('/api/orders/create', orderLimiter, verificarTokenOpcional, async (req,
             }
         }
 
-        // 🇻🇪 Verificar si la orden se está creando en horario nocturno de Venezuela (11:00 PM a 11:00 AM VET / UTC-4)
+// 🇻🇪 Verificar si la orden se está creando en horario nocturno según el Horario Dinámico configurado en "Verificador y Turno"
         const ahoraUtcMs = Date.now();
-        const offsetVzlaMs = 4 * 60 * 60 * 1000;
-        const fechaVzla = new Date(ahoraUtcMs - offsetVzlaMs);
-        const horaVzla = fechaVzla.getUTCHours();
-        const esFueraDeHorarioVzla = (horaVzla >= 23 || horaVzla < 11);
+        const infoHorarioCreacion = typeof calcularEstadoHorarioVenezuelaServer === 'function'
+            ? calcularEstadoHorarioVenezuelaServer(_ramScheduleConfig)
+            : null;
 
         let inicioRelojEntrega = new Date(ahoraUtcMs);
         let mensajeInicialOrden = 'Tu orden está en proceso. Un operador está verificando tu referencia de pago...';
 
-        if (esFueraDeHorarioVzla) {
-            let proxima11amUtcMs = Date.UTC(
-                fechaVzla.getUTCFullYear(),
-                fechaVzla.getUTCMonth(),
-                fechaVzla.getUTCDate(),
-                15, 0, 0, 0
-            );
-            if (horaVzla >= 23) {
-                proxima11amUtcMs += 24 * 60 * 60 * 1000;
-            }
-            inicioRelojEntrega = new Date(proxima11amUtcMs);
-            mensajeInicialOrden = '🌙 Compra registrada fuera de horario. Tu pedido está asegurado en cola prioritaria y se entregará a partir de las 11:00 AM.';
+        if (infoHorarioCreacion && infoHorarioCreacion.fueraDeHorario) {
+            inicioRelojEntrega = new Date(infoHorarioCreacion.proximaAperturaUtcMs);
+            mensajeInicialOrden = `🌙 Compra registrada fuera de horario. Tu pedido está asegurado en cola prioritaria y se entregará a partir de las ${infoHorarioCreacion.openTimeFormatted}.`;
         }
 
         const nuevaOrden = new Order({
@@ -9511,15 +9502,24 @@ app.post('/api/admin/product/save', verificarSoloAdmin, async (req, res) => {
         const slugNuevo = productData.slug.trim().toLowerCase().replace(/\s+/g, '-');
         const slugAnterior = (originalSlug || '').trim().toLowerCase();
 
-        // Asegurar cálculo exacto de Venta = Costo + Ganancia Fija en memoria (0ms) sin descargar los 5,156 productos
+// Asegurar cálculo exacto de Venta = Costo + Ganancia Fija en memoria (0ms) y reconstruir costUSD si vino en 0 desde el caché público
         const normalizarListaPaquetesRapido = (lista) => {
             if (!Array.isArray(lista)) return [];
             return lista.map(pkg => {
-                const cUsd = Number(pkg.costUSD || 0);
+                const vUsd = Number(pkg.priceUSD ?? pkg.usd ?? 0);
+                let cUsd = Number(pkg.costUSD || 0);
+                const profInput = (pkg.profitUSD !== undefined && pkg.profitUSD !== null) ? Number(pkg.profitUSD) : null;
+
+                // Si costUSD llegó en 0 pero el paquete tiene precio de venta mayor a la ganancia fija, reconstruir su costo real
+                if (cUsd <= 0 && profInput !== null && profInput > 0 && vUsd > profInput) {
+                    cUsd = Number((vUsd - profInput).toFixed(4));
+                    pkg.costUSD = cUsd;
+                }
+
                 if (pkg.autoPriceByProfit !== false && cUsd > 0) {
-                    const prof = pkg.profitUSD !== undefined && pkg.profitUSD !== null
-                        ? Number(pkg.profitUSD)
-                        : Math.max(0.15, Number(((pkg.priceUSD || 1) - cUsd).toFixed(2)));
+                    const prof = profInput !== null
+                        ? profInput
+                        : Math.max(0.15, Number(((vUsd || 1) - cUsd).toFixed(2)));
                     pkg.profitUSD = Number(prof.toFixed(2));
                     pkg.priceUSD = Number((cUsd + pkg.profitUSD).toFixed(2));
                     pkg.tokemsPrice = pkg.priceUSD;
@@ -11091,7 +11091,7 @@ async function ejecutarRescateYCorreccionCodigosSueltosCentralOne({ mode = 'AUTO
             }
         });
 
-        const resolverUuidDesdeIdempotencyKeyKZ = async (ordDoc) => {
+const resolverUuidDesdeIdempotencyKeyKZ = async (ordDoc) => {
             try {
                 const algoSt = ordDoc?.algoExecutionState || {};
                 const idempKey = (String(ordDoc?.apiOrderId || '').startsWith('kz-ord-') ? String(ordDoc.apiOrderId).trim() : '') ||
@@ -11101,7 +11101,7 @@ async function ejecutarRescateYCorreccionCodigosSueltosCentralOne({ mode = 'AUTO
 
                 let bodyReplay = algoSt.pendingReplacementBody || null;
                 if (!bodyReplay) {
-                    const itemsMeta = (Array.isArray(algoSt.currentBatchItems) && algoState?.currentBatchItems?.length > 0)
+                    const itemsMeta = (Array.isArray(algoSt.currentBatchItems) && algoSt.currentBatchItems.length > 0)
                         ? algoSt.currentBatchItems
                         : (Array.isArray(algoSt.orderedItemsMeta) ? algoSt.orderedItemsMeta : []);
                     const itemsValidos = itemsMeta.filter(it => it && it.centralOneProductId);
