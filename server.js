@@ -3352,9 +3352,89 @@ if (resend && resend.emails && typeof resend.emails.send === 'function' && !rese
     };
 }
 
-// 🚀 EJECUTOR PRINCIPAL DE ENTREGA (USA STOCK INTERNO PRIMERO + ALGORITMO PASO A PASO + CENTRAL ONE API)
+// 🔒 ESCUDO GLOBAL EN RAM + MONGODB CONTRA CÓDIGOS REPETIDOS
+const _ramDeliveredCodesHistorySet = new Set();
+let _ramDeliveredCodesLoaded = false;
+
+async function asegurarHistorialCodigosEntregadosEnRAM() {
+    if (_ramDeliveredCodesLoaded) return _ramDeliveredCodesHistorySet;
+    try {
+        const ordenesEntregadas = await Order.find({
+            status: 'ENTREGADO',
+            deliveredCode: { $nin: ['', null] }
+        }).select('deliveredCode').lean();
+
+        (ordenesEntregadas || []).forEach(o => {
+            String(o.deliveredCode || '').split(/\s*\|\s*|\r?\n/).forEach(c => {
+                const k = extraerCodigoCrudoDeTextoFormateado(c);
+                if (k && k.length >= 5 && !k.startsWith('PEDIDO ') && !k.startsWith('RECARGA ') && !k.includes('TOKEMS KZ')) {
+                    _ramDeliveredCodesHistorySet.add(k);
+                }
+            });
+        });
+        _ramDeliveredCodesLoaded = true;
+    } catch (e) {}
+    return _ramDeliveredCodesHistorySet;
+}
+
+async function esCodigoYaEntregadoAClienteKZ(rawCodeStr, excludeOrderId = '') {
+    const cleanKey = extraerCodigoCrudoDeTextoFormateado(rawCodeStr);
+    if (!cleanKey || cleanKey.length < 5) return false;
+
+    await asegurarHistorialCodigosEntregadosEnRAM();
+    if (_ramDeliveredCodesHistorySet.has(cleanKey)) {
+        return true;
+    }
+
+    const esc = cleanKey.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    const filtro = {
+        status: { $in: ['ENTREGADO', 'EJECUTANDO_API'] },
+        ...(excludeOrderId ? { orderId: { $ne: String(excludeOrderId).trim().toUpperCase() } } : {}),
+        $or: [
+            { deliveredCode: { $regex: new RegExp(esc, 'i') } },
+            { 'algoExecutionState.deliveredCodesList': { $regex: new RegExp(esc, 'i') } }
+        ]
+    };
+    const existeEnOrden = await Order.findOne(filtro).select('orderId').lean();
+    if (existeEnOrden) {
+        _ramDeliveredCodesHistorySet.add(cleanKey);
+        return true;
+    }
+    return false;
+}
+
+function registrarCodigosComoEntregadosEnRAM(deliveredCodeText) {
+    if (!deliveredCodeText) return;
+    String(deliveredCodeText).split(/\s*\|\s*|\r?\n/).forEach(c => {
+        const k = extraerCodigoCrudoDeTextoFormateado(c);
+        if (k && k.length >= 5 && !k.startsWith('PEDIDO ') && !k.startsWith('RECARGA ') && !k.includes('TOKEMS KZ')) {
+            _ramDeliveredCodesHistorySet.add(k);
+        }
+    });
+}
+
+function unirCodigosSinDuplicadosKZ(...listas) {
+    const vistos = new Set();
+    const resultado = [];
+    listas.forEach(arr => {
+        if (!Array.isArray(arr)) return;
+        arr.forEach(item => {
+            const str = String(item || '').trim();
+            if (!str) return;
+            const k = extraerCodigoCrudoDeTextoFormateado(str);
+            if (k && !vistos.has(k)) {
+                vistos.add(k);
+                resultado.push(str);
+            }
+        });
+    });
+    return resultado;
+}
+
+// 🚀 EJECUTOR PRINCIPAL DE ENTREGA (USA STOCK INTERNO VERIFICADO + ALGORITMO PASO A PASO + CENTRAL ONE API)
 async function ejecutarEntregaPorAPI(orden, productoDB) {
     orden.timerStartedAt = new Date();
+    await asegurarHistorialCodigosEntregadosEnRAM();
 
     if (!productoDB && orden.productSlug === 'calculadora-steam') {
         const metaSteam = Number(orden.algoExecutionState?.targetClientUSD || orden.baseAmountUSD || 5);
@@ -3428,6 +3508,30 @@ async function ejecutarEntregaPorAPI(orden, productoDB) {
     const esSteamOrder = String(orden.productSlug || '').toLowerCase().includes('steam') ||
                          String(platGroupActual).toLowerCase() === 'steam';
 
+    // 🧹 Purgar de las tarjetas de la Bóveda cualquier código que ya haya sido entregado a otro cliente antes de armar combinaciones
+    let bovedaLimpiadaAntesDeCombo = false;
+    for (const cPool of poolCards) {
+        if (Array.isArray(cPool.internalCodeStock) && cPool.internalCodeStock.length > 0) {
+            const limpios = [];
+            for (const rawCod of cPool.internalCodeStock) {
+                const yaUsado = await esCodigoYaEntregadoAClienteKZ(rawCod, orden.orderId);
+                if (!yaUsado) {
+                    limpios.push(rawCod);
+                } else {
+                    bovedaLimpiadaAntesDeCombo = true;
+                }
+            }
+            if (limpios.length !== cPool.internalCodeStock.length) {
+                cPool.internalCodeStock = limpios;
+            }
+        }
+    }
+    if (bovedaLimpiadaAntesDeCombo && settings) {
+        await StoreSettings.collection.updateOne(
+            { key: 'main_settings' },
+            { $set: { arbitrageBaseCards: settings.arbitrageBaseCards } }
+        ).catch(() => {});
+    }
     // 1. PRIORIDAD 1A: Bóveda de Pines de Oferta Relámpago
     if (ofertaActivaMatch && Array.isArray(ofertaActivaMatch.backupPinVault) && ofertaActivaMatch.backupPinVault.length > 0) {
         const pinOfertaRaw = String(ofertaActivaMatch.backupPinVault.shift() || '').trim();
@@ -7179,17 +7283,16 @@ app.post('/api/orders/create', orderLimiter, verificarTokenOpcional, async (req,
 // 📡 3. CONSULTA EN VIVO DE LA BARRA DE PROGRESO + AUTO-FUSIÓN BLINDADA DE STOCK PROPIO Y CENTRAL ONE
 const _lastLiveStatusCoCheckMap = new Map();
 
-// 🛡️ Auto-Curador Global en Order.prototype.save: Protege códigos de Stock Propio e impide que un proceso tardío pise una orden ya ENTREGADA
+// 🛡️ Auto-Curador Global en Order.prototype.save + Purga Permanente de Códigos Ya Usados en Stock Propio
 if (!Order.prototype._kzOwnStockMergeHooked) {
     Order.prototype._kzOwnStockMergeHooked = true;
     const _prevSaveMerge = Order.prototype.save;
     Order.prototype.save = async function(...args) {
         try {
-            // Si una petición en curso intenta guardar EJECUTANDO_API pero un Webhook o Vigilante ya había entregado la orden en BD, conservar ENTREGADO
             if (!this.isNew && this.orderId && (this.status === 'EJECUTANDO_API' || !this.apiOrderId || String(this.apiOrderId).startsWith('kz-ord-'))) {
                 const docEnBD = await Order.collection.findOne(
                     { orderId: this.orderId },
-                    { projection: { status: 1, deliveredCode: 1, apiOrderId: 1, completedAt: 1 } }
+                    { projection: { status: 1, deliveredCode: 1, apiOrderId: 1, completedAt: 1, algoExecutionState: 1 } }
                 );
                 if (docEnBD) {
                     const idBD = String(docEnBD.apiOrderId || '').trim();
@@ -7207,53 +7310,108 @@ if (!Order.prototype._kzOwnStockMergeHooked) {
             }
 
             const algoSt = this.algoExecutionState;
-            if (algoSt && Array.isArray(algoSt.ownStockCodesReserved) && algoSt.ownStockCodesReserved.length > 0) {
-                const reservados = algoSt.ownStockCodesReserved.filter(Boolean);
-                const listaActual = Array.isArray(algoSt.deliveredCodesList) ? algoSt.deliveredCodesList : [];
-                const vistosList = new Set();
-                const fusionLista = [];
-
-                [...reservados, ...listaActual].forEach(c => {
-                    const rk = extraerCodigoCrudoDeTextoFormateado(c);
-                    if (rk && !vistosList.has(rk)) {
-                        vistosList.add(rk);
-                        fusionLista.push(c);
-                    }
-                });
+            if (algoSt) {
+                const reservados = Array.isArray(algoSt.ownStockCodesReserved) ? algoSt.ownStockCodesReserved.filter(Boolean) : [];
+                const listaActual = Array.isArray(algoSt.deliveredCodesList) ? algoSt.deliveredCodesList.filter(Boolean) : [];
+                const fusionLista = unirCodigosSinDuplicadosKZ(reservados, listaActual);
 
                 algoSt.deliveredCodesList = fusionLista;
                 algoSt.deliveredCardsCount = fusionLista.length;
                 this.algoExecutionState = algoSt;
                 this.markModified('algoExecutionState');
 
-                if (this.status === 'ENTREGADO' && this.deliveredCode) {
-                    const partesEntregadas = String(this.deliveredCode)
-                        .split(/\s*\|\s*|\r?\n/)
-                        .map(s => s.trim())
-                        .filter(Boolean);
+                const esCierreManual = String(this.apiOrderId || '').startsWith('MANUAL-') || Boolean(algoSt.manuallyCompletedWhilePendingCO);
+                const totalEsperadas = Number(algoSt.totalCardsExpected) || 0;
 
-                    const vistosDeliv = new Set();
-                    const fusionEntregados = [];
-
-                    [...reservados, ...partesEntregadas].forEach(c => {
-                        const rk = extraerCodigoCrudoDeTextoFormateado(c);
-                        if (rk && !vistosDeliv.has(rk)) {
-                            vistosDeliv.add(rk);
-                            fusionEntregados.push(c);
-                        }
-                    });
-
+                // 🔒 IMPEDIR CIERRE PREMATURO: Si una orden híbrida (Stock Propio + Central One) aún tiene menos códigos únicos que totalCardsExpected, mantenerla en EJECUTANDO_API esperando la tarjeta que falta de Central One
+                if (this.status === 'ENTREGADO' && algoSt.isAlgorithmOrder && !esCierreManual && totalEsperadas > 1) {
+                    const partesDeliv = String(this.deliveredCode || '').split(/\s*\|\s*|\r?\n/).map(s => s.trim()).filter(Boolean);
+                    const unicosTotales = unirCodigosSinDuplicadosKZ(fusionLista, partesDeliv);
+                    if (unicosTotales.length < totalEsperadas && this.apiOrderId && !String(this.apiOrderId).startsWith('INTERNAL-VAULT')) {
+                        this.status = 'EJECUTANDO_API';
+                        this.progressPercent = 85;
+                        this.deliveredCode = '';
+                        this.statusMessage = `Procesando entrega automática (${unicosTotales.length}/${totalEsperadas} tarjetas listas)...`;
+                    } else if (unicosTotales.length > 0) {
+                        this.deliveredCode = unicosTotales.slice(0, totalEsperadas).join('  |  ');
+                    }
+                } else if (this.status === 'ENTREGADO' && this.deliveredCode && reservados.length > 0) {
+                    const partesEntregadas = String(this.deliveredCode).split(/\s*\|\s*|\r?\n/).map(s => s.trim()).filter(Boolean);
+                    const fusionEntregados = unirCodigosSinDuplicadosKZ(reservados, partesEntregadas);
                     if (fusionEntregados.length > 0) {
-                        this.deliveredCode = fusionEntregados.join('  |  ');
+                        this.deliveredCode = (totalEsperadas > 0 ? fusionEntregados.slice(0, totalEsperadas) : fusionEntregados).join('  |  ');
                     }
                 }
+            }
+
+            if (this.status === 'ENTREGADO' && this.deliveredCode) {
+                registrarCodigosComoEntregadosEnRAM(this.deliveredCode);
             }
         } catch (e) {}
         return _prevSaveMerge.apply(this, args);
     };
 }
 
-// 🔄 RESCATADOR Y SINCRONIZADOR DIRECTO DE ÓRDENES EN "EJECUTANDO_API" (CON O SIN UUID)
+// 🔒 Interceptor en StoreSettings.collection.updateOne: Impide que cualquier código ya entregado en una orden vuelva a guardarse en internalCodeStock
+setTimeout(async () => {
+    try {
+        await asegurarHistorialCodigosEntregadosEnRAM();
+
+        const filtrarTarjetasContraHistorialEntregado = (cardsArr) => {
+            if (!Array.isArray(cardsArr)) return cardsArr;
+            cardsArr.forEach(c => {
+                if (c && Array.isArray(c.internalCodeStock) && c.internalCodeStock.length > 0) {
+                    c.internalCodeStock = c.internalCodeStock.filter(cod => {
+                        const k = extraerCodigoCrudoDeTextoFormateado(cod);
+                        return k && !_ramDeliveredCodesHistorySet.has(k);
+                    });
+                }
+            });
+            return cardsArr;
+        };
+
+        if (!StoreSettings.collection._kzAntiDupStockHooked) {
+            StoreSettings.collection._kzAntiDupStockHooked = true;
+            const _origUpdateOne = StoreSettings.collection.updateOne.bind(StoreSettings.collection);
+            StoreSettings.collection.updateOne = async function(filter, update, options) {
+                try {
+                    await asegurarHistorialCodigosEntregadosEnRAM();
+                    if (update && update.$set && Array.isArray(update.$set.arbitrageBaseCards)) {
+                        filtrarTarjetasContraHistorialEntregado(update.$set.arbitrageBaseCards);
+                    }
+                } catch (e) {}
+                return _origUpdateOne(filter, update, options);
+            };
+        }
+
+        // Limpieza inmediata al arrancar el servidor de cualquier código repetido que haya quedado en internalCodeStock
+        const stDoc = await StoreSettings.findOne({ key: 'main_settings' }).select('arbitrageBaseCards').lean();
+        if (stDoc && Array.isArray(stDoc.arbitrageBaseCards)) {
+            let huboPurga = false;
+            stDoc.arbitrageBaseCards.forEach(c => {
+                if (Array.isArray(c.internalCodeStock) && c.internalCodeStock.length > 0) {
+                    const antes = c.internalCodeStock.length;
+                    c.internalCodeStock = c.internalCodeStock.filter(cod => {
+                        const k = extraerCodigoCrudoDeTextoFormateado(cod);
+                        return k && !_ramDeliveredCodesHistorySet.has(k);
+                    });
+                    if (c.internalCodeStock.length !== antes) huboPurga = true;
+                }
+            });
+            if (huboPurga) {
+                await StoreSettings.collection.updateOne(
+                    { key: 'main_settings' },
+                    { $set: { arbitrageBaseCards: stDoc.arbitrageBaseCards } }
+                );
+                if (typeof _ramFastSettingsTs !== 'undefined') _ramFastSettingsTs = 0;
+                if (typeof _ramBootstrapPayload !== 'undefined') _ramBootstrapPayload = null;
+                console.log('🧹 [Anti-Duplicados] Códigos ya entregados purgados automáticamente del Stock Propio.');
+            }
+        }
+    } catch (e) {}
+}, 2800);
+
+// 🔄 RESCATADOR Y SINCRONIZADOR DIRECTO DE ÓRDENES EN "EJECUTANDO_API" (CON DESDUPLICACIÓN ESTRICTA)
 async function sincronizarYRescatarOrdenEnEjecucionKZ(orderIdOrDoc, forzarConsultaManual = false) {
     const headersCO = obtenerHeadersCentralOne();
     if (!headersCO) return null;
@@ -7272,17 +7430,17 @@ async function sincronizarYRescatarOrdenEnEjecucionKZ(orderIdOrDoc, forzarConsul
     if (!ordenDB || ordenDB.status !== 'EJECUTANDO_API') return ordenDB;
 
     const algoSt = ordenDB.algoExecutionState || null;
-    const codigosYaGuardados = [
-        ...((algoSt && Array.isArray(algoSt.ownStockCodesReserved)) ? algoSt.ownStockCodesReserved : []),
-        ...((algoSt && Array.isArray(algoSt.deliveredCodesList)) ? algoSt.deliveredCodesList : [])
-    ];
+    const codigosYaGuardados = unirCodigosSinDuplicadosKZ(
+        (algoSt && Array.isArray(algoSt.ownStockCodesReserved)) ? algoSt.ownStockCodesReserved : [],
+        (algoSt && Array.isArray(algoSt.deliveredCodesList)) ? algoSt.deliveredCodesList : []
+    );
 
-    // Si ya tenía todos los códigos completos en memoria/BD, cerrarla como ENTREGADO de inmediato
+    // Solo cerrar como ENTREGADO si la cantidad de códigos ÚNICOS ya alcanzó totalCardsExpected
     if (ordenDB.deliveredCode || (algoSt && Number(algoSt.totalCardsExpected) > 0 && codigosYaGuardados.length >= Number(algoSt.totalCardsExpected))) {
         ordenDB.status = 'ENTREGADO';
         ordenDB.progressPercent = 100;
         if (!ordenDB.deliveredCode && codigosYaGuardados.length > 0) {
-            ordenDB.deliveredCode = Array.from(new Set(codigosYaGuardados)).join('  |  ');
+            ordenDB.deliveredCode = codigosYaGuardados.slice(0, Number(algoSt.totalCardsExpected) || codigosYaGuardados.length).join('  |  ');
         }
         ordenDB.statusMessage = '¡Tu pedido ha sido entregado automáticamente con éxito!';
         ordenDB.completedAt = ordenDB.completedAt || new Date();
