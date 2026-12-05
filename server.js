@@ -2097,10 +2097,11 @@ function extraerStringCodigoDeElementoCO(cEntry) {
 // 🔒 Cola secuencial en RAM para que si Central One libera 2 o más pedidos en el mismo segundo jamás se pisen al guardar en Stock Propio
 let _stockSaveMutexPromise = Promise.resolve();
 
-// 🏦 Guarda de forma atómica y secuencial en el Stock Propio (internalCodeStock) cualquier código que Central One libere después de una entrega manual o reembolso
+// 🏦 Guarda de forma atómica y secuencial en el Stock Propio (Bóveda o Paquete como Minecraft/PSN/Steam) cualquier código que Central One libere tras una entrega manual o reembolso
 async function guardarCodigosRecuperadosEnStockInterno(ordenDB, listaObjetosCodigos = [], codigosPlanos = [], coOrderReference = '') {
     const tareaGuardado = async () => {
         try {
+            await asegurarHistorialCodigosEntregadosEnRAM();
             const settings = await StoreSettings.findOne({ key: 'main_settings' });
             if (!settings) return 0;
             if (!Array.isArray(settings.arbitrageBaseCards)) settings.arbitrageBaseCards = [];
@@ -2119,6 +2120,7 @@ async function guardarCodigosRecuperadosEnStockInterno(ordenDB, listaObjetosCodi
 
             const textoOrdenLow = `${ordenDB?.productSlug || ''} ${ordenDB?.productName || ''} ${ordenDB?.algoExecutionState?.platformGroup || ''}`.toLowerCase();
             const platOrden = detectarPlataformaDeTextoCentralOne(textoOrdenLow);
+            const facialPaqueteOrden = extraerNumeroFacialDeTextoServer(`${ordenDB?.packageName || ''} ${ordenDB?.productName || ''}`);
 
             const itemsProcesar = Array.isArray(listaObjetosCodigos) && listaObjetosCodigos.length > 0
                 ? listaObjetosCodigos
@@ -2127,14 +2129,14 @@ async function guardarCodigosRecuperadosEnStockInterno(ordenDB, listaObjetosCodi
                     : []);
 
             for (const itemCode of itemsProcesar) {
-                const textoItem = `${itemCode.name || ''} ${itemCode.sku || ''}`;
+                const textoItem = `${itemCode.name || ''} ${itemCode.sku || ''} ${ordenDB?.packageName || ''}`;
                 const platItem = detectarPlataformaDeTextoCentralOne(textoItem) || platOrden;
-                const facialNum = extraerNumeroFacialDeTextoServer(textoItem);
+                const facialNum = extraerNumeroFacialDeTextoServer(`${itemCode.name || ''} ${itemCode.sku || ''}`) || facialPaqueteOrden;
 
                 const metaMatch = emparejarItemCentralOneConMetaKZ(
                     {
                         catalog_item_id: itemCode.catalogItemId || itemCode.centralOneProductId || '',
-                        sku: itemCode.sku || '',
+                        sku: itemCode.sku || ordenDB?.apiProductSku || '',
                         product_name: itemCode.name || `${ordenDB?.productName || ''} ${ordenDB?.packageName || ''}`,
                         unit_price: itemCode.unitCostUSD || 0
                     },
@@ -2143,12 +2145,13 @@ async function guardarCodigosRecuperadosEnStockInterno(ordenDB, listaObjetosCodi
                     settings.arbitrageBaseCards
                 );
 
-                // 1. Buscar tarjeta exacta en la Bóveda por cardId, UUID o SKU (verificando plataforma)
+                // 1. Buscar tarjeta exacta en la Bóveda de Tarjetas Base (Steam, PlayStation, Xbox, Nintendo, LoL)
                 let cPool = settings.arbitrageBaseCards.find(c => {
                     if (itemCode.cardId && c.cardId === itemCode.cardId) return true;
                     if (metaMatch && metaMatch.cardId && c.cardId === metaMatch.cardId) return true;
                     if (itemCode.catalogItemId && String(c.centralOneProductId || '').trim() === String(itemCode.catalogItemId).trim()) return true;
                     if (itemCode.sku && String(c.centralOneSku || '').trim().toUpperCase() === String(itemCode.sku).trim().toUpperCase()) return true;
+                    if (ordenDB?.apiProductSku && String(c.centralOneSku || '').trim().toUpperCase() === String(ordenDB.apiProductSku).trim().toUpperCase()) return true;
                     return false;
                 });
 
@@ -2156,9 +2159,9 @@ async function guardarCodigosRecuperadosEnStockInterno(ordenDB, listaObjetosCodi
                     cPool = null;
                 }
 
-                // 2. Emparejar por valor facial exacto (ej. 800000 VND === 800000) o por monto en USD dentro de la misma plataforma
+                // 2. Emparejar por valor facial exacto (ej. PlayStation 25 USD o 120000 VND) dentro de la misma plataforma
                 if (!cPool && platItem) {
-                    const montoUsdBuscado = Number(itemCode.unitClientUSD) || 0;
+                    const montoUsdBuscado = Number(itemCode.unitClientUSD) || facialPaqueteOrden || 0;
                     cPool = settings.arbitrageBaseCards.find(c => {
                         if (String(c.platformGroup || '').toLowerCase() !== platItem) return false;
                         const fCard = Number(c.faceValueOrigin) || extraerNumeroFacialDeTextoServer(`${c.name || ''} ${c.centralOneSku || ''}`);
@@ -2175,7 +2178,11 @@ async function guardarCodigosRecuperadosEnStockInterno(ordenDB, listaObjetosCodi
                 for (const rawC of listaCruda) {
                     const limpio = rawC.includes('➔') ? rawC.split('➔').slice(1).join('➔').trim() : String(rawC || '').trim();
                     const clave = extraerCodigoCrudoDeTextoFormateado(limpio);
-                    if (!limpio || !clave) continue;
+                    if (!limpio || !clave || clave === 'STOCK_OK') continue;
+
+                    // 🔒 Verificar que este código no haya sido entregado ya a un cliente
+                    const yaFueEntregado = await esCodigoYaEntregadoAClienteKZ(limpio);
+                    if (yaFueEntregado) continue;
 
                     if (cPool) {
                         if (!Array.isArray(cPool.internalCodeStock)) cPool.internalCodeStock = [];
@@ -2183,36 +2190,82 @@ async function guardarCodigosRecuperadosEnStockInterno(ordenDB, listaObjetosCodi
                             cPool.internalCodeStock.push(limpio);
                             codigosExistentesEnBoveda.add(clave);
                             guardadosEnBovedaCount++;
-                            detallesGuardados.push(`[${(cPool.platformGroup || platItem || 'POOL').toUpperCase()}] ${cPool.name}: ${limpio}`);
+                            detallesGuardados.push(`[${(cPool.platformGroup || platItem || 'BÓVEDA').toUpperCase()}] ${cPool.name}: ${limpio}`);
                         }
                     } else {
-                        codigosSinTarjetaBoveda.push(limpio);
+                        codigosSinTarjetaBoveda.push({
+                            code: limpio,
+                            catalogItemId: itemCode.catalogItemId || '',
+                            sku: itemCode.sku || ordenDB?.apiProductSku || ''
+                        });
                     }
                 }
             }
 
-            if (codigosSinTarjetaBoveda.length > 0 && ordenDB && ordenDB.productSlug) {
-                const prodDB = await CatalogProduct.findOne({ slug: ordenDB.productSlug });
+            // 3. Si es un producto directo que no está en la Bóveda del Algoritmo (ej: Minecraft, Roblox, Windows 11, etc.), guardarlo en la Bóveda de Pines de su paquete (backupPinVault)
+            if (codigosSinTarjetaBoveda.length > 0) {
+                let prodDB = (ordenDB && ordenDB.productSlug)
+                    ? await CatalogProduct.findOne({ slug: ordenDB.productSlug })
+                    : null;
+
+                if (!prodDB) {
+                    const primerItem = codigosSinTarjetaBoveda[0];
+                    if (primerItem.catalogItemId || primerItem.sku) {
+                        prodDB = await CatalogProduct.findOne({
+                            $or: [
+                                ...(primerItem.catalogItemId ? [{ 'packages.centralOneProductId': primerItem.catalogItemId }, { 'altPackages.centralOneProductId': primerItem.catalogItemId }] : []),
+                                ...(primerItem.sku ? [{ 'packages.apiProductSku': primerItem.sku }, { 'altPackages.apiProductSku': primerItem.sku }] : [])
+                            ]
+                        });
+                    }
+                }
+
                 if (prodDB) {
-                    const usarAlt = Boolean(prodDB.useAltPricing && Array.isArray(prodDB.altPackages) && prodDB.altPackages.length > 0);
-                    const listaPaq = usarAlt ? prodDB.altPackages : (prodDB.packages || []);
-                    const pkg = listaPaq.find(p =>
-                        String(p.packageId || '').trim() === String(ordenDB.packageId || '').trim() ||
-                        String(p.name || '').trim().toLowerCase() === String(ordenDB.packageName || '').trim().toLowerCase()
-                    );
-                    if (pkg) {
-                        if (!Array.isArray(pkg.backupPinVault)) pkg.backupPinVault = [];
-                        for (const codSuelto of codigosSinTarjetaBoveda) {
-                            if (!pkg.backupPinVault.includes(codSuelto)) {
-                                pkg.backupPinVault.push(codSuelto);
-                                guardadosEnPaqueteCount++;
-                                detallesGuardados.push(`${prodDB.name} (${pkg.name}): ${codSuelto}`);
+                    const buscarPaqueteEnLista = (arrPaq) => {
+                        if (!Array.isArray(arrPaq)) return null;
+                        return arrPaq.find(p =>
+                            (ordenDB?.packageId && String(p.packageId || '').trim() === String(ordenDB.packageId).trim()) ||
+                            (ordenDB?.packageName && String(p.name || '').trim().toLowerCase() === String(ordenDB.packageName).trim().toLowerCase()) ||
+                            codigosSinTarjetaBoveda.some(cs =>
+                                (cs.catalogItemId && String(p.centralOneProductId || '').trim() === cs.catalogItemId) ||
+                                (cs.sku && String(p.apiProductSku || '').trim().toUpperCase() === String(cs.sku).toUpperCase())
+                            )
+                        ) || arrPaq[0] || null;
+                    };
+
+                    const pkgMain = buscarPaqueteEnLista(prodDB.packages);
+                    const pkgAlt = buscarPaqueteEnLista(prodDB.altPackages);
+                    const pkgRef = (prodDB.useAltPricing && pkgAlt) ? pkgAlt : (pkgMain || pkgAlt);
+
+                    if (pkgRef) {
+                        for (const itemSuelto of codigosSinTarjetaBoveda) {
+                            const codSuelto = itemSuelto.code;
+                            if (pkgMain) {
+                                if (!Array.isArray(pkgMain.backupPinVault)) pkgMain.backupPinVault = [];
+                                if (!pkgMain.backupPinVault.includes(codSuelto)) {
+                                    pkgMain.backupPinVault.push(codSuelto);
+                                    pkgMain.providerInStock = true;
+                                }
                             }
+                            if (pkgAlt) {
+                                if (!Array.isArray(pkgAlt.backupPinVault)) pkgAlt.backupPinVault = [];
+                                if (!pkgAlt.backupPinVault.includes(codSuelto)) {
+                                    pkgAlt.backupPinVault.push(codSuelto);
+                                    pkgAlt.providerInStock = true;
+                                }
+                            }
+                            guardadosEnPaqueteCount++;
+                            detallesGuardados.push(`[PAQUETE ${prodDB.name}] ${pkgRef.name}: ${codSuelto}`);
                         }
+
                         if (guardadosEnPaqueteCount > 0) {
-                            prodDB.markModified('packages');
-                            prodDB.markModified('altPackages');
-                            await prodDB.save();
+                            await CatalogProduct.collection.updateOne(
+                                { _id: prodDB._id },
+                                { $set: { packages: prodDB.packages, altPackages: prodDB.altPackages } }
+                            );
+                            if (typeof _ramFastProductsTs !== 'undefined') _ramFastProductsTs = 0;
+                            if (typeof _ramBootstrapPayload !== 'undefined') _ramBootstrapPayload = null;
+                            if (typeof _ramBootstrapTs !== 'undefined') _ramBootstrapTs = 0;
                         }
                     }
                 }
@@ -2224,8 +2277,8 @@ async function guardarCodigosRecuperadosEnStockInterno(ordenDB, listaObjetosCodi
                 await registrarAlertaCentralOne(settings, {
                     type: 'BACK_IN_STOCK',
                     severity: 'OK',
-                    title: `🏦 +${totalRecuperados} código(s) guardados automáticamente en tu Stock Propio (${coOrderReference || (ordenDB ? '#' + ordenDB.orderId : 'Central One')})`,
-                    detail: `Código liberado por Central One y depositado en tu stock listo para la próxima venta: ${detallesGuardados.join(' • ')}`
+                    title: `🏦 +${totalRecuperados} código(s) guardados automáticamente en tu Stock (${coOrderReference || (ordenDB ? '#' + ordenDB.orderId : 'Central One')})`,
+                    detail: `Código liberado por Central One tras entrega manual y depositado en tu stock listo para la próxima venta: ${detallesGuardados.join(' • ')}`
                 });
 
                 await StoreSettings.collection.updateOne(
@@ -6245,14 +6298,116 @@ async function construirYGuardarBootstrapEnRAM(req = null) {
     if (settings.heroConfig && settings.heroConfig.mascotUrl) {
         settings.heroConfig.mascotUrl = convertirCampoImagenACdnUrl(settings.heroConfig.mascotUrl, baseUrl);
     }
-    if (Array.isArray(settings.flashOffers)) {
+if (Array.isArray(settings.flashOffers)) {
         settings.flashOffers = settings.flashOffers.map(of => {
             const copia = { ...of };
+            const cantCodigos = Array.isArray(of.backupPinVault) ? of.backupPinVault.filter(Boolean).length : 0;
+            copia.offerMode = of.offerMode === 'STOCK' ? 'STOCK' : 'TIME';
+            copia.vaultCodesCount = cantCodigos;
+            copia.stockRemaining = copia.offerMode === 'STOCK'
+                ? (cantCodigos > 0 ? cantCodigos : Math.max(0, parseInt(of.stockRemaining, 10) || 0))
+                : (parseInt(of.stockRemaining, 10) || 0);
             delete copia.backupPinVault;
             if (copia.img) copia.img = convertirCampoImagenACdnUrl(copia.img, baseUrl);
             if (copia.pkgIconUrl) copia.pkgIconUrl = convertirCampoImagenACdnUrl(copia.pkgIconUrl, baseUrl);
             return copia;
         });
+    }
+
+    // 📦 Registrar el motor de descuento automático de stock de ofertas (1 sola vez)
+    if (!global._kzFlashStockEngineBound) {
+        global._kzFlashStockEngineBound = true;
+
+        // 1. Validar stock disponible antes de permitir crear la orden
+        app.use(['/api/orders/create', '/api/binance-pay/create-checkout'], async (req, res, next) => {
+            try {
+                const { orderType, productSlug, packageId, packageName } = req.body || {};
+                if (orderType === 'TOKEM_TOPUP' || !productSlug) return next();
+
+                const slugBuscado = String(productSlug).trim().toLowerCase();
+                const idPkgBuscado = String(packageId || '').trim();
+                const nomPkgBuscado = String(packageName || '').trim().toLowerCase();
+
+                const stDoc = await obtenerSettingsCheckoutRAM(false);
+                const ofertaMatch = (stDoc?.flashOffers || []).find(of =>
+                    of && of.active !== false &&
+                    String(of.slug || '').trim().toLowerCase() === slugBuscado &&
+                    (String(of.pkgId || '').trim() === idPkgBuscado ||
+                     String(of.linkedPackageId || '').trim() === idPkgBuscado ||
+                     (nomPkgBuscado && String(of.title || '').trim().toLowerCase() === nomPkgBuscado))
+                );
+
+                if (ofertaMatch && ofertaMatch.offerMode === 'STOCK') {
+                    const cods = Array.isArray(ofertaMatch.backupPinVault) ? ofertaMatch.backupPinVault.filter(Boolean).length : 0;
+                    const stockActual = cods > 0 ? cods : Math.max(0, parseInt(ofertaMatch.stockRemaining, 10) || 0);
+                    if (stockActual <= 0) {
+                        return res.status(400).json({
+                            error: `🔥 ¡Se agotó! El último código o cupo de la oferta "${ofertaMatch.title}" acaba de ser adquirido por otro jugador.`
+                        });
+                    }
+                    // Evitar que una fecha vieja apague una oferta configurada en Modo Stock
+                    ofertaMatch.expiresAt = null;
+                }
+                next();
+            } catch (e) {
+                next();
+            }
+        });
+
+        // 2. Descontar stock y auto-apagar la oferta al llegar a 0 cuando la orden se entrega
+        const _prevOrderSaveFlash = Order.prototype.save;
+        Order.prototype.save = async function(...args) {
+            const wasDeliveredBefore = Boolean(this._wasAlreadyDeliveredFlashStock);
+            const resDoc = await _prevOrderSaveFlash.apply(this, args);
+
+            try {
+                if (this.status === 'ENTREGADO' && !wasDeliveredBefore && this.productSlug) {
+                    this._wasAlreadyDeliveredFlashStock = true;
+                    const slugOrd = String(this.productSlug).trim().toLowerCase();
+                    const idPkgOrd = String(this.packageId || '').trim();
+                    const nomPkgOrd = String(this.packageName || '').trim().toLowerCase();
+
+                    const stFull = await StoreSettings.findOne({ key: 'main_settings' }).select('flashOffers').lean();
+                    if (stFull && Array.isArray(stFull.flashOffers)) {
+                        const idxOf = stFull.flashOffers.findIndex(of =>
+                            of && of.active !== false &&
+                            String(of.slug || '').trim().toLowerCase() === slugOrd &&
+                            (String(of.pkgId || '').trim() === idPkgOrd ||
+                             String(of.linkedPackageId || '').trim() === idPkgOrd ||
+                             (nomPkgOrd && String(of.title || '').trim().toLowerCase() === nomPkgOrd))
+                        );
+
+                        if (idxOf !== -1) {
+                            const ofTarget = stFull.flashOffers[idxOf];
+                            const usabaVaultOferta = String(this.apiOrderId || '').startsWith('VAULT-FLASH-');
+                            const cantEnVault = Array.isArray(ofTarget.backupPinVault) ? ofTarget.backupPinVault.filter(Boolean).length : 0;
+
+                            if (ofTarget.offerMode === 'STOCK' || usabaVaultOferta) {
+                                if (usabaVaultOferta || cantEnVault > 0) {
+                                    ofTarget.stockRemaining = cantEnVault;
+                                } else {
+                                    ofTarget.stockRemaining = Math.max(0, (parseInt(ofTarget.stockRemaining, 10) || 1) - 1);
+                                }
+
+                                if (ofTarget.offerMode === 'STOCK' && ofTarget.stockRemaining <= 0) {
+                                    ofTarget.active = false;
+                                }
+
+                                await StoreSettings.collection.updateOne(
+                                    { key: 'main_settings' },
+                                    { $set: { flashOffers: stFull.flashOffers } }
+                                );
+                                _ramFastSettingsTs = 0;
+                                _ramBootstrapPayload = null;
+                                _ramBootstrapTs = 0;
+                            }
+                        }
+                    }
+                }
+            } catch (eFlash) {}
+
+            return resDoc;
+        };
     }
     if (settings.steamCalculatorConfig && typeof settings.steamCalculatorConfig === 'object') {
         ['heroBannerUrl', 'cardThumbUrl', 'menuIconImgUrl'].forEach(k => {
