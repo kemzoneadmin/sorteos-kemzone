@@ -8419,18 +8419,26 @@ if (!Order.prototype._kzQueueCacheHooked) {
         return r;
     };
 
-    // Interceptar también Order.findOneAndUpdate (ej. órdenes expiradas de Binance en segundo plano) para actualizar la cola RAM al instante
+    // Interceptar query.exec en Order.findOneAndUpdate manteniendo intacto el encadenamiento .select() y .lean() de Mongoose
     const _prevFindOneAndUpdate = Order.findOneAndUpdate.bind(Order);
-    Order.findOneAndUpdate = async function(...args) {
-        const doc = await _prevFindOneAndUpdate(...args);
-        if (doc && doc.orderId) {
-            inyectarOrdenEnRamQueueCache(doc);
-            _ramOperatorTotalsTs = 0;
-            if (typeof evaluarYDispararAlertaTelegramOrden === 'function') {
-                evaluarYDispararAlertaTelegramOrden(doc);
-            }
+    Order.findOneAndUpdate = function(...args) {
+        const query = _prevFindOneAndUpdate(...args);
+        if (query && typeof query.exec === 'function' && !query._kzExecHooked) {
+            query._kzExecHooked = true;
+            const _origExec = query.exec.bind(query);
+            query.exec = async function(...execArgs) {
+                const doc = await _origExec(...execArgs);
+                if (doc && doc.orderId) {
+                    inyectarOrdenEnRamQueueCache(doc);
+                    _ramOperatorTotalsTs = 0;
+                    if (typeof evaluarYDispararAlertaTelegramOrden === 'function') {
+                        evaluarYDispararAlertaTelegramOrden(doc);
+                    }
+                }
+                return doc;
+            };
         }
-        return doc;
+        return query;
     };
 }
 
