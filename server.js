@@ -9837,18 +9837,23 @@ app.post('/api/admin/settings', verificarSoloAdmin, async (req, res) => {
             }));
         }
 
-        // Guardado atómico directo en MongoDB (Evita errores de versión o exclusión de Mongoose)
+// Guardado atómico directo en MongoDB (Evita errores de versión o exclusión de Mongoose)
         await StoreSettings.collection.updateOne(
             { key: 'main_settings' },
             { $set: camposSet },
             { upsert: true }
         );
 
+        let productosRecalculados = null;
         if (Array.isArray(arbitrageBaseCards)) {
-            setImmediate(() => {
-                recalcularPreciosYAlgoritmoTiendaKZ().catch(() => {});
-            });
+            await recalcularPreciosYAlgoritmoTiendaKZ();
+            productosRecalculados = await CatalogProduct.find()
+                .sort({ sortOrder: 1 })
+                .select('-packages.targetSchemaCache -altPackages.targetSchemaCache')
+                .lean();
         }
+
+        invalidarCacheTiendaBootstrapRAM();
 
         const settingsActualizado = await StoreSettings.findOne({ key: 'main_settings' })
             .select('-centralOneCatalogCache -centralOneCoverageCache -processedWebhookIds')
@@ -9856,7 +9861,8 @@ app.post('/api/admin/settings', verificarSoloAdmin, async (req, res) => {
 
         return res.json({
             success: true,
-            settings: settingsActualizado
+            settings: settingsActualizado,
+            ...(productosRecalculados ? { products: productosRecalculados } : {})
         });
     } catch (error) {
         console.error('Error en /api/admin/settings:', error);
