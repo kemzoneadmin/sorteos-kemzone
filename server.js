@@ -497,6 +497,7 @@ exchangeRateApplied: { type: Number, required: true }, // Tasa KZ aplicada
 approvedByWorker: { type: String, default: '' },
     completedAt: { type: Date, default: null },
     timerStartedAt: { type: Date, default: Date.now },
+    waitCyclesCount: { type: Number, default: 0 },
     clientChoseToWait: { type: Boolean, default: false },
     cancelledByDelayRefund: { type: Boolean, default: false },
     refundTicketId: { type: String, default: '' },
@@ -513,9 +514,22 @@ approvedByWorker: { type: String, default: '' },
 
 OrderSchema.index({ status: 1, fecha: -1 });
 OrderSchema.index({ paymentReference: 1, fecha: -1 });
-const Order = mongoose.model('Order', OrderSchema, 'kz_orders');
 
-// 🎫 2.5 SISTEMA DE TICKETS DE ERRORES Y SOPORTE (CON CHAT EN VIVO Y AUTO-OPTIMIZACIÓN)
+// 🌙 Hook nativo pre-compilación para aplicar el Horario Operativo a toda nueva orden
+OrderSchema.pre('save', function(next) {
+    try {
+        if (this.isNew && this.status === 'EN_PROCESO' && !this.isWaitingBinanceAuto && typeof calcularEstadoHorarioVenezuelaServer === 'function') {
+            const infoH = calcularEstadoHorarioVenezuelaServer(typeof _ramScheduleConfig !== 'undefined' ? _ramScheduleConfig : null);
+            if (infoH && infoH.fueraDeHorario) {
+                this.timerStartedAt = new Date(infoH.proximaAperturaUtcMs);
+                this.statusMessage = `🌙 Compra registrada fuera de horario. Tu pedido está asegurado en cola prioritaria y se entregará a partir de las ${infoH.openTimeFormatted}.`;
+            }
+        }
+    } catch (e) {}
+    if (typeof next === 'function') next();
+});
+
+const Order = mongoose.model('Order', OrderSchema, 'kz_orders');
 const SupportTicketSchema = new mongoose.Schema({
     ticketId: { type: String, required: true, unique: true, uppercase: true, index: true },
     orderId: { type: String, default: '', uppercase: true, index: true },
@@ -3301,38 +3315,74 @@ function formatearCodigoConEtiquetaPlataforma(codeStr, amountUSD, platformGroup 
     return `Código ${montoComa}$ ➔ ${limpio}`;
 }
 
-// 🛡️ Candado Ultrarrápido en RAM (0ms): Bloquea compras de paquetes sin stock sin hacer doble consulta a MongoDB
+// 🛡️ Candado Ultrarrápido en RAM (0ms): Bloquea compras de paquetes sin stock y Ofertas Relámpago agotadas (offerMode: STOCK)
 app.use(['/api/orders/create', '/api/binance-pay/create-checkout'], express.json(), async (req, res, next) => {
     try {
         const { orderType, productSlug, packageId, packageName } = req.body || {};
         const slugClean = String(productSlug || '').trim().toLowerCase();
-        if (!slugClean || orderType === 'TOKEM_TOPUP' || slugClean === 'tokems-kz' || slugClean === 'calculadora-steam') {
+        if (!slugClean || orderType === 'TOKEM_TOPUP' || slugClean === 'tokems-kz') {
             return next();
         }
-        const prodDB = typeof obtenerProductoCheckoutRAM === 'function'
-            ? await obtenerProductoCheckoutRAM(slugClean)
-            : await CatalogProduct.findOne({ slug: slugClean })
-                .select('slug active useAltPricing packages.packageId packages.name packages.inStock packages.providerInStock packages.backupPinVault altPackages.packageId altPackages.name altPackages.inStock altPackages.providerInStock altPackages.backupPinVault')
-                .lean();
-        if (!prodDB) return next();
 
-        const listaPaq = (prodDB.useAltPricing && Array.isArray(prodDB.altPackages) && prodDB.altPackages.length > 0)
-            ? prodDB.altPackages
-            : (prodDB.packages || []);
         const idBuscado = String(packageId || '').trim();
         const nomBuscado = String(packageName || '').trim().toLowerCase();
 
-        const pkg = listaPaq.find(p =>
-            String(p.packageId || p.id || '').trim() === idBuscado ||
-            (nomBuscado && String(p.name || '').trim().toLowerCase() === nomBuscado)
+        // 1. Validar primero si es una Oferta Relámpago en Modo STOCK
+        const stDoc = typeof obtenerSettingsCheckoutRAM === 'function'
+            ? await obtenerSettingsCheckoutRAM(false)
+            : await StoreSettings.findOne({ key: 'main_settings' }).select('flashOffers').lean();
+
+        const ofertaMatch = (stDoc?.flashOffers || []).find(of =>
+            of && of.active !== false &&
+            String(of.slug || '').trim().toLowerCase() === slugClean &&
+            (String(of.pkgId || '').trim() === idBuscado ||
+             String(of.linkedPackageId || '').trim() === idBuscado ||
+             (nomBuscado && String(of.title || '').trim().toLowerCase() === nomBuscado))
         );
 
-        if (pkg) {
-            const tienePinesRespaldo = Array.isArray(pkg.backupPinVault) && pkg.backupPinVault.length > 0;
-            if (pkg.inStock === false || (pkg.providerInStock === false && !tienePinesRespaldo)) {
+        if (ofertaMatch && ofertaMatch.offerMode === 'STOCK') {
+            const cods = Array.isArray(ofertaMatch.backupPinVault) ? ofertaMatch.backupPinVault.filter(Boolean).length : 0;
+            const stockActual = cods > 0 ? cods : Math.max(0, parseInt(ofertaMatch.stockRemaining, 10) || 0);
+            if (stockActual <= 0) {
                 return res.status(400).json({
-                    error: `Por el momento el paquete "${pkg.name}" se encuentra agotado temporalmente. Por favor selecciona otro paquete disponible.`
+                    error: `🔥 ¡Se agotó! El último código o cupo de la oferta "${ofertaMatch.title}" acaba de ser adquirido por otro jugador.`
                 });
+            }
+            ofertaMatch.expiresAt = null;
+        }
+
+        if (slugClean === 'calculadora-steam') {
+            return next();
+        }
+
+        // 2. Validar stock del paquete en el Catálogo (si no tiene códigos propios en la oferta)
+        const tieneCodigosPropiosOferta = Boolean(ofertaMatch && Array.isArray(ofertaMatch.backupPinVault) && ofertaMatch.backupPinVault.filter(Boolean).length > 0);
+        if (!tieneCodigosPropiosOferta) {
+            const prodDB = typeof obtenerProductoCheckoutRAM === 'function'
+                ? await obtenerProductoCheckoutRAM(slugClean)
+                : await CatalogProduct.findOne({ slug: slugClean })
+                    .select('slug active useAltPricing packages.packageId packages.name packages.inStock packages.providerInStock packages.backupPinVault altPackages.packageId altPackages.name altPackages.inStock altPackages.providerInStock altPackages.backupPinVault')
+                    .lean();
+            if (!prodDB) return next();
+
+            const listaPaq = (prodDB.useAltPricing && Array.isArray(prodDB.altPackages) && prodDB.altPackages.length > 0)
+                ? prodDB.altPackages
+                : (prodDB.packages || []);
+
+            const idVincOferta = ofertaMatch && ofertaMatch.linkedPackageId ? String(ofertaMatch.linkedPackageId).trim() : '';
+            const pkg = listaPaq.find(p =>
+                String(p.packageId || p.id || '').trim() === idBuscado ||
+                (idVincOferta && String(p.packageId || p.id || '').trim() === idVincOferta) ||
+                (nomBuscado && String(p.name || '').trim().toLowerCase() === nomBuscado)
+            );
+
+            if (pkg) {
+                const tienePinesRespaldo = Array.isArray(pkg.backupPinVault) && pkg.backupPinVault.length > 0;
+                if (pkg.inStock === false || (pkg.providerInStock === false && !tienePinesRespaldo)) {
+                    return res.status(400).json({
+                        error: `Por el momento el paquete "${pkg.name}" se encuentra agotado temporalmente. Por favor selecciona otro paquete disponible.`
+                    });
+                }
             }
         }
         next();
@@ -3390,6 +3440,14 @@ StoreSettings.schema.pre('save', function() {
         _ramCentralOneCatalogCache = this.centralOneCatalogCache;
         obtenerIndicesCatalogoEnRAM(_ramCentralOneCatalogCache);
     }
+});
+
+// 🔄 Al guardar cualquier cambio en StoreSettings (incluyendo Bóveda arbitrageBaseCards o sincronización Central One), invalidar cachés RAM en 0ms
+StoreSettings.schema.post('save', function() {
+    _ramBootstrapPayload = null;
+    _ramBootstrapTs = 0;
+    if (typeof _ramFastSettingsTs !== 'undefined') _ramFastSettingsTs = 0;
+    if (typeof _ramBootstrapMutationCounter !== 'undefined') _ramBootstrapMutationCounter++;
 });
 
 // Evita que el envío de correos de pedidos entregados congele el botón de "Aprobar"
@@ -8291,6 +8349,7 @@ if (!app.response._kzBandwidthOptimizerInstalled) {
                         _ramRecentDeletedOrderIds.delete(first);
                     }
                     invalidarCacheColaTrabajadorRAM();
+                    _ramOperatorTotalsTs = 0;
                 } else if (
                     p.startsWith('/api/orders/') ||
                     p.startsWith('/api/worker/') ||
@@ -8300,6 +8359,7 @@ if (!app.response._kzBandwidthOptimizerInstalled) {
                 ) {
                     if (body && body.order && body.order.orderId) {
                         inyectarOrdenEnRamQueueCache(body.order);
+                        _ramOperatorTotalsTs = 0;
                     } else {
                         invalidarCacheColaTrabajadorRAM();
                     }
@@ -8314,14 +8374,16 @@ if (!app.response._kzBandwidthOptimizerInstalled) {
             }
 
             if (req && req.path === '/api/store/bootstrap' && body && body.success && Array.isArray(body.products)) {
-                const verTienda = `bv_${_ramBootstrapMutationCounter}_${body.products.length}_${body.settings?.exchangeRateVES || 0}_${body.settings?.bcvRateVES || 0}_${body.settings?.storeOpen === false ? 0 : 1}`;
+                const firmaCompleta = body.catalogPriceSignature || `${body.products.length}_${body.settings?.exchangeRateVES || 0}_${body.settings?.bcvRateVES || 0}`;
+                const verTienda = `bv_${_ramBootstrapMutationCounter}_${firmaCompleta}_${body.settings?.storeOpen === false ? 0 : 1}`;
                 body.version = verTienda;
                 const clientVer = String(req.query?.knownVersion || '').trim();
-                if (clientVer && clientVer === verTienda) {
+                if (clientVer && clientVer !== '0' && clientVer === verTienda) {
                     return _origExpressJson.call(this, {
                         success: true,
                         notModified: true,
                         version: verTienda,
+                        forceReloadEpoch: _ramForceReloadEpoch,
                         serverTimestamp: Date.now()
                     });
                 }
@@ -8344,13 +8406,31 @@ if (!app.response._kzBandwidthOptimizerInstalled) {
     };
 }
 
+let _ramOperatorTotalsCache = null;
+let _ramOperatorTotalsTs = 0;
+
 if (!Order.prototype._kzQueueCacheHooked) {
     Order.prototype._kzQueueCacheHooked = true;
     const _prevOrdSave = Order.prototype.save;
     Order.prototype.save = async function(...args) {
         const r = await _prevOrdSave.apply(this, args);
         inyectarOrdenEnRamQueueCache(r || this);
+        _ramOperatorTotalsTs = 0;
         return r;
+    };
+
+    // Interceptar también Order.findOneAndUpdate (ej. órdenes expiradas de Binance en segundo plano) para actualizar la cola RAM al instante
+    const _prevFindOneAndUpdate = Order.findOneAndUpdate.bind(Order);
+    Order.findOneAndUpdate = async function(...args) {
+        const doc = await _prevFindOneAndUpdate(...args);
+        if (doc && doc.orderId) {
+            inyectarOrdenEnRamQueueCache(doc);
+            _ramOperatorTotalsTs = 0;
+            if (typeof evaluarYDispararAlertaTelegramOrden === 'function') {
+                evaluarYDispararAlertaTelegramOrden(doc);
+            }
+        }
+        return doc;
     };
 }
 
@@ -8366,8 +8446,31 @@ if (!SupportTicket.prototype._kzQueueCacheHooked) {
     };
 }
 
-let _ramOperatorTotalsCache = null;
-let _ramOperatorTotalsTs = 0;
+// 🧹 Recolector automático de basura en RAM cada 5 minutos (Evita crecimiento infinito de Maps y Sets en Railway)
+setInterval(() => {
+    try {
+        const podarSet = (s, max = 400) => {
+            if (!s || typeof s.size !== 'number') return;
+            while (s.size > max) {
+                const first = s.values().next().value;
+                s.delete(first);
+            }
+        };
+        const podarMap = (m, max = 400) => {
+            if (!m || typeof m.size !== 'number') return;
+            while (m.size > max) {
+                const firstKey = m.keys().next().value;
+                m.delete(firstKey);
+            }
+        };
+        if (typeof _ramVerifiedPlayersCache !== 'undefined') podarMap(_ramVerifiedPlayersCache, 400);
+        if (typeof _lastLiveStatusCoCheckMap !== 'undefined') podarMap(_lastLiveStatusCoCheckMap, 400);
+        if (typeof _telegramPreventiveAlertSentSet !== 'undefined') podarSet(_telegramPreventiveAlertSentSet, 400);
+        if (global._tgNotifiedOrdersSet) podarSet(global._tgNotifiedOrdersSet, 500);
+        if (global._tgNotifiedTicketsSet) podarSet(global._tgNotifiedTicketsSet, 400);
+        if (typeof _ramDeliveredCodesHistorySet !== 'undefined') podarSet(_ramDeliveredCodesHistorySet, 3000);
+    } catch (e) {}
+}, 5 * 60 * 1000);
 
 app.get('/api/worker/queue', verificarTrabajadorOAdmin, async (req, res) => {
     res.set('Cache-Control', 'no-store, no-cache, must-revalidate, proxy-revalidate');
