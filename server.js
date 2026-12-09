@@ -2326,7 +2326,7 @@ async function guardarCodigosRecuperadosEnStockInterno(ordenDB, listaObjetosCodi
 }
 
 // 🔎 CONSULTAR ESTADO DETALLADO, CÓDIGOS ENTREGADOS Y LÍNEAS FALTANTES EN CENTRAL ONE
-async function verificarYExtraerEntregaCentralOne(coOrderId, headers, poolCards = null, esSteamOrder = false, fallbackUnitUSD = 0, algoState = null, platformGroupHint = '') {
+async function verificarYExtraerEntregaCentralOne(coOrderId, headers, poolCards = null, esSteamOrder = false, fallbackUnitUSD = 0, algoState = null, platformGroupHint = '', productNameHint = '') {
     const resOrder = await axios.get(`${CENTRAL_ONE_BASE_URL}/orders/${encodeURIComponent(coOrderId)}`, {
         headers,
         timeout: 15000
@@ -2363,15 +2363,39 @@ async function verificarYExtraerEntregaCentralOne(coOrderId, headers, poolCards 
                 headers,
                 timeout: 14000
             });
-            const dCodes = resCodes.data?.order || resCodes.data?.data?.order || resCodes.data?.data || resCodes.data || {};
-            rawCodeItems = dCodes.items || dCodes.codes || resCodes.data?.items || resCodes.data?.codes || (Array.isArray(resCodes.data) ? resCodes.data : []);
-            if (!Array.isArray(rawCodeItems)) rawCodeItems = [];
+            const rawData = resCodes.data;
+            const dCodes = rawData?.order || rawData?.data?.order || rawData?.data || rawData || {};
+            if (Array.isArray(dCodes)) {
+                rawCodeItems = dCodes;
+            } else if (Array.isArray(dCodes.items)) {
+                rawCodeItems = dCodes.items;
+            } else if (Array.isArray(dCodes.codes)) {
+                rawCodeItems = dCodes.codes;
+            } else if (Array.isArray(dCodes.deliveries)) {
+                rawCodeItems = dCodes.deliveries;
+            } else if (Array.isArray(dCodes.vouchers)) {
+                rawCodeItems = dCodes.vouchers;
+            } else if (Array.isArray(rawData?.items)) {
+                rawCodeItems = rawData.items;
+            } else if (Array.isArray(rawData?.codes)) {
+                rawCodeItems = rawData.codes;
+            } else if (Array.isArray(rawData)) {
+                rawCodeItems = rawData;
+            } else if (dCodes && (dCodes.code || dCodes.pin || dCodes.voucher_code)) {
+                rawCodeItems = [dCodes];
+            }
         } catch (errCodes) {
             rawCodeItems = [];
         }
 
-        if (rawCodeItems.length === 0 && lines.some(l => Array.isArray(l.codes) || Array.isArray(l.vouchers) || Array.isArray(l.pins) || l.code || l.pin || l.voucher_code)) {
-            rawCodeItems = lines;
+        if (rawCodeItems.length === 0) {
+            if (Array.isArray(coOrder.codes) && coOrder.codes.length > 0) {
+                rawCodeItems = coOrder.codes;
+            } else if (Array.isArray(coOrder.deliveries) && coOrder.deliveries.length > 0) {
+                rawCodeItems = coOrder.deliveries;
+            } else if (lines.some(l => Array.isArray(l.codes) || Array.isArray(l.vouchers) || Array.isArray(l.pins) || Array.isArray(l.delivery?.codes) || l.code || l.pin || l.voucher_code || l.delivery?.code)) {
+                rawCodeItems = lines;
+            }
         }
 
         rawCodeItems.forEach((ci, itemIdx) => {
@@ -2380,8 +2404,11 @@ async function verificarYExtraerEntregaCentralOne(coOrderId, headers, poolCards 
             else if (Array.isArray(ci?.vouchers)) rawArr = ci.vouchers;
             else if (Array.isArray(ci?.pins)) rawArr = ci.pins;
             else if (Array.isArray(ci?.delivered_codes)) rawArr = ci.delivered_codes;
+            else if (Array.isArray(ci?.delivery?.codes)) rawArr = ci.delivery.codes;
             else if (typeof ci === 'string') rawArr = [ci];
-            else if (ci && (ci.code || ci.pin || ci.voucher_code || ci.voucher || ci.key || ci.serial)) rawArr = [ci];
+            else if (ci && (ci.code || ci.pin || ci.voucher_code || ci.voucher || ci.key || ci.serial || ci.delivery?.code)) {
+                rawArr = [ci.delivery?.code ? ci.delivery : ci];
+            }
 
             const arrCodes = rawArr.map(extraerStringCodigoDeElementoCO).filter(Boolean);
             if (arrCodes.length > 0) {
@@ -2408,15 +2435,19 @@ async function verificarYExtraerEntregaCentralOne(coOrderId, headers, poolCards 
                     ? Number(metaLinea.unitCostUSD)
                     : Number(lineFallback.unit_price || 0);
 
+                const nombreProdParaEtiqueta = productNameHint || ciEnriquecido.product_name || (metaLinea && metaLinea.name) || '';
+                const platLinea = platGrupo || (metaLinea && metaLinea.platformGroup) || detectarPlataformaDeTextoCentralOne(`${nombreProdParaEtiqueta} ${ciEnriquecido.sku || ''}`);
+                const esRealmenteSteam = Boolean(esSteamOrder || platLinea === 'steam' || /steam/i.test(nombreProdParaEtiqueta));
+
                 const codigosFormateadosItem = [];
                 const codigosCrudosLimpios = [];
 
                 arrCodes.forEach(rawClean => {
                     globalCodeIndex++;
                     codigosCrudosLimpios.push(rawClean);
-                    const formateado = (typeof formatearCodigoConEtiquetaPlataforma === 'function' && (esSteamOrder || (algoState && algoState.isAlgorithmOrder)))
-                        ? formatearCodigoConEtiquetaPlataforma(rawClean, unitUsdLinea, platGrupo || (metaLinea && metaLinea.platformGroup) || 'steam', esSteamOrder)
-                        : formatearCodigoConEtiquetaSteam(rawClean, unitUsdLinea, esSteamOrder);
+                    const formateado = typeof formatearCodigoConEtiquetaPlataforma === 'function'
+                        ? formatearCodigoConEtiquetaPlataforma(rawClean, unitUsdLinea, platLinea || nombreProdParaEtiqueta, esRealmenteSteam, nombreProdParaEtiqueta)
+                        : (esRealmenteSteam ? formatearCodigoConEtiquetaSteam(rawClean, unitUsdLinea, true) : rawClean);
                     codigosFormateadosItem.push(formateado);
                 });
 
@@ -2437,12 +2468,17 @@ async function verificarYExtraerEntregaCentralOne(coOrderId, headers, poolCards 
         });
     };
 
+    const requierePinCodigo = Boolean(esSteamOrder || (algoState && algoState.isAlgorithmOrder) || lines.some(l => !l.target_payload));
+
     if (totalDeliveredCount > 0 || esCompletadaCO || st === 'partially_completed') {
         await extraerCodigosDesdeEndpointOLineas();
-        const requierePinCodigo = Boolean(esSteamOrder || (algoState && algoState.isAlgorithmOrder) || lines.some(l => !l.target_payload));
         if (esCompletadaCO && codigosPlanos.length === 0 && requierePinCodigo) {
-            await new Promise(r => setTimeout(r, 700));
+            await new Promise(r => setTimeout(r, 900));
             await extraerCodigosDesdeEndpointOLineas();
+            if (codigosPlanos.length === 0) {
+                await new Promise(r => setTimeout(r, 1200));
+                await extraerCodigosDesdeEndpointOLineas();
+            }
         }
     }
 
@@ -2479,6 +2515,20 @@ async function verificarYExtraerEntregaCentralOne(coOrderId, headers, poolCards 
     });
 
     if (esCompletadaCO) {
+        // 🔒 Candado estricto: si la orden es de Código/PIN (como Steam 0,60 USD) y Central One aún no devolvió el string del código, NO cerrarla con "PEDIDO COMPLETADO (CO-ORD-...)"
+        if (requierePinCodigo && codigosPlanos.length === 0) {
+            return {
+                state: 'PROCESSING',
+                codigosPlanos: [],
+                codigosPorItem: [],
+                missingLineItems,
+                deliveredCardsCount: 0,
+                totalCardsRequested: totalRequestedCount,
+                referenceCode: coOrder.reference_code || coOrderId,
+                raw: coOrder
+            };
+        }
+
         const textoFinal = codigosPlanos.length > 0
             ? codigosPlanos.join('  |  ')
             : `PEDIDO COMPLETADO (${coOrder.reference_code || 'OK'})`;
@@ -3542,6 +3592,124 @@ function unirCodigosSinDuplicadosKZ(...listas) {
     return resultado;
 }
 
+// 🏷️ Formateador Universal de Etiquetas de Códigos (Steam Wallet solo para Steam; Nombre Real para Minecraft, PSN, Xbox, Nintendo, Roblox, LoL, etc.)
+function obtenerNombreLimpioProductoParaCodigo(rawProductName = '', platformGroup = '', esSteam = false) {
+    const prodClean = String(rawProductName || '')
+        .replace(/\(Por ID\)/gi, '')
+        .replace(/\(Interna\)/gi, '')
+        .replace(/\(Venezuela\s*\/\s*Global\)/gi, '')
+        .replace(/\(USA\)/gi, '')
+        .replace(/Gift Cards?\s*\(USD\)/gi, '')
+        .replace(/Gift Cards?/gi, '')
+        .replace(/\s{2,}/g, ' ')
+        .trim();
+
+    const pLow = `${prodClean} ${platformGroup}`.toLowerCase();
+    if (esSteam || pLow.includes('steam')) return 'Steam Wallet';
+    if (pLow.includes('minecraft')) return prodClean || 'Minecraft Java & Bedrock';
+    if (pLow.includes('playstation') || pLow.includes('psn')) return 'PlayStation';
+    if (pLow.includes('nintendo') || pLow.includes('eshop')) return 'Nintendo eShop';
+    if (pLow.includes('xbox')) return 'Xbox';
+    if (pLow.includes('roblox') || pLow.includes('robux')) return 'Roblox';
+    if (pLow.includes('league of legends') || /\blol\b/.test(pLow) || pLow.includes('riot')) return 'League of Legends';
+    if (pLow.includes('fortnite')) return 'Fortnite';
+    if (pLow.includes('epic games')) return 'Epic Games';
+    if (pLow.includes('windows')) return prodClean || 'Windows 11 Pro';
+    if (pLow.includes('free fire')) return 'Free Fire';
+    return prodClean || 'Código Digital';
+}
+
+function formatearCodigoConEtiquetaPlataforma(codeStr, amountUSD, platformGroup = '', esSteam = false, customProductName = '') {
+    let limpio = String(codeStr || '').trim();
+    if (!limpio) return '';
+
+    // Si traía una etiqueta previa (con ➔), separar el código crudo para validar si la etiqueta era correcta
+    let montoPrevioDetectado = 0;
+    if (limpio.includes('➔')) {
+        const partes = limpio.split('➔');
+        const lblPrev = partes[0].trim();
+        const codSolo = partes.slice(1).join('➔').trim();
+        const mNum = lblPrev.match(/(\d+[.,]\d+)/);
+        if (mNum) montoPrevioDetectado = parseFloat(mNum[1].replace(',', '.')) || 0;
+
+        // Si no es Steam pero tenía puesto "Steam Wallet", reemplazar la etiqueta por el nombre real del producto
+        if (!esSteam && /steam\s+wallet/i.test(lblPrev)) {
+            limpio = codSolo;
+        } else {
+            return limpio;
+        }
+    }
+
+    const num = Number(amountUSD) > 0 ? Number(amountUSD) : montoPrevioDetectado;
+    const etiquetaBase = obtenerNombreLimpioProductoParaCodigo(customProductName, platformGroup, esSteam);
+    if (num <= 0) return `${etiquetaBase} ➔ ${limpio}`;
+    const montoComa = num.toFixed(2).replace('.', ',');
+    return `${etiquetaBase} ${montoComa}$ ➔ ${limpio}`;
+}
+
+// 🛠️ Auto-Curador al iniciar el servidor: corrige etiquetas "Steam Wallet" en productos que no son Steam (ej. #KZ-321072 Minecraft) y rescata códigos de órdenes con "PEDIDO COMPLETADO (CO-ORD-...)" (ej. #KZ-502628)
+setTimeout(async () => {
+    try {
+        // 1. Corregir órdenes que no son de Steam pero quedaron con "Steam Wallet" en deliveredCode
+        const ordenesConSteamLabel = await Order.find({
+            deliveredCode: { $regex: /Steam Wallet/i },
+            productSlug: { $not: /steam/i },
+            productName: { $not: /steam/i }
+        }).limit(50);
+
+        for (const ord of ordenesConSteamLabel) {
+            const nombreReal = obtenerNombreLimpioProductoParaCodigo(ord.productName, '', false);
+            const nuevoCodigo = String(ord.deliveredCode || '').replace(/Steam Wallet/gi, nombreReal);
+            if (nuevoCodigo !== ord.deliveredCode) {
+                ord.deliveredCode = nuevoCodigo;
+                await Order.collection.updateOne({ _id: ord._id }, { $set: { deliveredCode: nuevoCodigo } });
+            }
+        }
+
+        // 2. Rescatar órdenes de Gift Card / Steam que quedaron con "PEDIDO COMPLETADO (CO-ORD-...)" sin el PIN
+        const headersCO = obtenerHeadersCentralOne();
+        if (headersCO) {
+            const ordenesSinPinTexto = await Order.find({
+                deliveredCode: { $regex: /^PEDIDO COMPLETADO \((CO-ORD-|C1-)/i }
+            }).limit(25);
+
+            if (ordenesSinPinTexto.length > 0) {
+                const resList = await axios.get(`${CENTRAL_ONE_BASE_URL}/orders?limit=80`, { headers: headersCO, timeout: 12000 }).catch(() => null);
+                const listaCO = resList?.data?.orders || resList?.data?.items || resList?.data?.data || [];
+                const settingsDoc = await StoreSettings.findOne({ key: 'main_settings' }).select('arbitrageBaseCards').lean();
+                const poolCards = settingsDoc?.arbitrageBaseCards || [];
+
+                for (const ord of ordenesSinPinTexto) {
+                    const mRef = String(ord.deliveredCode || '').match(/\((CO-ORD-[^)]+|C1-[^)]+)\)/i);
+                    const refCodeBuscado = mRef ? mRef[1].trim().toUpperCase() : '';
+                    let coUuid = (ord.apiOrderId && !ord.apiOrderId.startsWith('kz-ord-')) ? ord.apiOrderId : '';
+
+                    if (!coUuid && refCodeBuscado) {
+                        const matchEnLista = listaCO.find(x => String(x.reference_code || '').trim().toUpperCase() === refCodeBuscado);
+                        if (matchEnLista && matchEnLista.id) coUuid = matchEnLista.id;
+                    }
+
+                    if (coUuid) {
+                        const esSteamOrd = /steam/i.test(`${ord.productSlug} ${ord.productName}`);
+                        const montoPkg = extraerMetaUsdDeNombrePaqueteServer({ name: ord.packageName, targetClientUSD: ord.algoExecutionState?.targetClientUSD }) || Number(ord.baseAmountUSD || 0);
+                        const check = await verificarYExtraerEntregaCentralOne(coUuid, headersCO, poolCards, esSteamOrd, montoPkg, ord.algoExecutionState, '', ord.productName).catch(() => null);
+
+                        if (check && Array.isArray(check.codigosPlanos) && check.codigosPlanos.length > 0) {
+                            const pinReal = check.codigosPlanos.join('  |  ');
+                            await Order.collection.updateOne(
+                                { _id: ord._id },
+                                { $set: { deliveredCode: pinReal, apiOrderId: coUuid } }
+                            );
+                            console.log(`✅ [Auto-Rescate PIN] Orden #${ord.orderId} actualizada con su código real: ${pinReal}`);
+                        }
+                    }
+                }
+                if (typeof invalidarCacheColaTrabajadorRAM === 'function') invalidarCacheColaTrabajadorRAM();
+            }
+        }
+    } catch (e) {}
+}, 6000);
+
 // 🚀 EJECUTOR PRINCIPAL DE ENTREGA (USA STOCK INTERNO VERIFICADO + ALGORITMO PASO A PASO + CENTRAL ONE API)
 async function ejecutarEntregaPorAPI(orden, productoDB) {
     orden.timerStartedAt = new Date();
@@ -3615,9 +3783,14 @@ async function ejecutarEntregaPorAPI(orden, productoDB) {
         ? _ramCentralOneCatalogCache
         : (settings?.centralOneCatalogCache || null);
 
-    const platGroupActual = (productoDB && productoDB.smartPlatformGroup) || (String(orden.productSlug || '').toLowerCase().includes('playstation') ? 'playstation' : (String(orden.productSlug || '').toLowerCase().includes('nintendo') ? 'nintendo' : 'steam'));
-    const esSteamOrder = String(orden.productSlug || '').toLowerCase().includes('steam') ||
-                         String(platGroupActual).toLowerCase() === 'steam';
+    // 🎯 Detectar la plataforma real SIN forzar 'steam' por defecto en productos que no son de Steam (como Minecraft)
+    const textoProdIdentidad = `${orden.productSlug || ''} ${orden.productName || ''}`.toLowerCase();
+    const platDetectadaPorNombre = detectarPlataformaDeTextoCentralOne(textoProdIdentidad);
+    const platGroupActual = (productoDB && productoDB.isSmartCodeProduct && productoDB.smartPlatformGroup)
+        ? productoDB.smartPlatformGroup
+        : (platDetectadaPorNombre || orden.productName || 'codigo');
+    const esSteamOrder = textoProdIdentidad.includes('steam') ||
+                         (Boolean(productoDB && productoDB.isSmartCodeProduct) && String(productoDB.smartPlatformGroup || '').toLowerCase() === 'steam' && !platDetectadaPorNombre);
 
     // 🧹 Purgar de las tarjetas de la Bóveda cualquier código que ya haya sido entregado a otro cliente antes de armar combinaciones
     let bovedaLimpiadaAntesDeCombo = false;
@@ -8480,6 +8653,132 @@ setInterval(() => {
     } catch (e) {}
 }, 5 * 60 * 1000);
 
+// 🎮 Distingue entre Tarjetas de Saldo/Moneda (llevan monto X,XX$) vs Juegos/Licencias Completas como Minecraft (solo llevan el nombre del juego sin precio)
+function esProductoDeSaldoOMonedaServer(productName = '', platformGroup = '', esSteam = false) {
+    const txt = `${productName} ${platformGroup}`.toLowerCase();
+    if (txt.includes('minecraft') || txt.includes('windows') || txt.includes('office') || txt.includes('antivirus')) {
+        return false;
+    }
+    if (esSteam || /steam|playstation|psn|nintendo|eshop|xbox|roblox|robux|league of legends|\blol\b|riot|itunes|apple|google play|razer|wallet|gift\s*card|tarjeta/i.test(txt)) {
+        return true;
+    }
+    return false;
+}
+
+// Sobrescribir el formateador para que Minecraft y juegos completos muestren SOLO su nombre sin el precio en $
+formatearCodigoConEtiquetaPlataforma = function(codeStr, amountUSD, platformGroup = '', esSteam = false, customProductName = '') {
+    let limpio = String(codeStr || '').trim();
+    if (!limpio) return '';
+
+    let montoPrevioDetectado = 0;
+    if (limpio.includes('➔')) {
+        const partes = limpio.split('➔');
+        const lblPrev = partes[0].trim();
+        const codSolo = partes.slice(1).join('➔').trim();
+        const mNum = lblPrev.match(/(\d+[.,]\d+)/);
+        if (mNum) montoPrevioDetectado = parseFloat(mNum[1].replace(',', '.')) || 0;
+        limpio = codSolo;
+    }
+
+    const etiquetaBase = obtenerNombreLimpioProductoParaCodigo(customProductName, platformGroup, esSteam);
+    const llevaMonto = esProductoDeSaldoOMonedaServer(customProductName || etiquetaBase, platformGroup, esSteam);
+    const num = Number(amountUSD) > 0 ? Number(amountUSD) : montoPrevioDetectado;
+
+    if (!llevaMonto || num <= 0) {
+        return `${etiquetaBase} ➔ ${limpio}`;
+    }
+    const montoComa = num.toFixed(2).replace('.', ',');
+    return `${etiquetaBase} ${montoComa}$ ➔ ${limpio}`;
+};
+
+// Limpiar de inmediato en MongoDB el "21,10$" o "Steam Wallet" de cualquier orden de Minecraft (#KZ-321072)
+setTimeout(async () => {
+    try {
+        const ordenesMinecraft = await Order.find({
+            $or: [
+                { productSlug: { $regex: /minecraft/i } },
+                { productName: { $regex: /minecraft/i } }
+            ],
+            deliveredCode: { $nin: ['', null] }
+        }).limit(50);
+
+        for (const ord of ordenesMinecraft) {
+            const partes = String(ord.deliveredCode || '').split(/\s*\|\s*/).map(b => {
+                const codLimpio = b.includes('➔') ? b.split('➔').slice(1).join('➔').trim() : b.trim();
+                return `Minecraft Java & Bedrock ➔ ${codLimpio}`;
+            });
+            const nuevoTexto = partes.join('  |  ');
+            if (nuevoTexto !== ord.deliveredCode) {
+                await Order.collection.updateOne({ _id: ord._id }, { $set: { deliveredCode: nuevoTexto } });
+            }
+        }
+        if (typeof invalidarCacheColaTrabajadorRAM === 'function') invalidarCacheColaTrabajadorRAM();
+    } catch (e) {}
+}, 4500);
+
+// Función auxiliar no-bloqueante para actualizar los totales históricos de cada operador en RAM
+let _operatorTotalsAggInFlight = false;
+async function actualizarTotalesOperadoresEnRAM() {
+    if (_operatorTotalsAggInFlight) return _ramOperatorTotalsCache || {};
+    _operatorTotalsAggInFlight = true;
+    try {
+        const aggRows = await Order.aggregate([
+            { $match: { status: { $in: ['ENTREGADO', 'RECHAZADO', 'EN_REVISION', 'EN_PROCESO', 'EJECUTANDO_API', 'ERROR_API'] }, isWaitingBinanceAuto: { $ne: true } } },
+            {
+                $project: {
+                    status: 1,
+                    claimed: { $trim: { input: { $toLower: { $ifNull: ['$claimedByWorker', ''] } } } },
+                    approved: { $trim: { input: { $toLower: { $ifNull: ['$approvedByWorker', ''] } } } },
+                    reviewed: { $trim: { input: { $toLower: { $ifNull: ['$reviewedByWorker', ''] } } } }
+                }
+            },
+            {
+                $group: {
+                    _id: { status: '$status', claimed: '$claimed', approved: '$approved', reviewed: '$reviewed' },
+                    count: { $sum: 1 }
+                }
+            }
+        ]).catch(() => []);
+
+        const totalsMap = {};
+        const ensureOp = (k) => {
+            if (!totalsMap[k]) totalsMap[k] = { approved: 0, rejected: 0, review: 0, claimed: 0, all: 0 };
+        };
+
+        aggRows.forEach(row => {
+            const { status, claimed, approved, reviewed } = row._id || {};
+            const cnt = Number(row.count) || 0;
+            let opKey = '__AUTO_OR_OWNER__';
+            if (claimed && claimed.includes('@')) opKey = claimed;
+            else if (approved && approved.includes('@') && !approved.startsWith('auto-')) opKey = approved;
+            else if (reviewed && reviewed.includes('@')) opKey = reviewed;
+
+            ensureOp(opKey);
+            if (status === 'ENTREGADO') {
+                totalsMap[opKey].approved += cnt;
+                totalsMap[opKey].all += cnt;
+            } else if (status === 'RECHAZADO') {
+                totalsMap[opKey].rejected += cnt;
+                totalsMap[opKey].all += cnt;
+            } else if (status === 'EN_REVISION') {
+                totalsMap[opKey].review += cnt;
+                totalsMap[opKey].all += cnt;
+            } else if (claimed) {
+                totalsMap[opKey].claimed += cnt;
+                totalsMap[opKey].all += cnt;
+            }
+        });
+
+        _ramOperatorTotalsCache = totalsMap;
+        _ramOperatorTotalsTs = Date.now();
+        return totalsMap;
+    } catch (e) {
+        return _ramOperatorTotalsCache || {};
+    } finally {
+        _operatorTotalsAggInFlight = false;
+    }
+}
+
 app.get('/api/worker/queue', verificarTrabajadorOAdmin, async (req, res) => {
     res.set('Cache-Control', 'no-store, no-cache, must-revalidate, proxy-revalidate');
     try {
@@ -8490,89 +8789,13 @@ app.get('/api/worker/queue', verificarTrabajadorOAdmin, async (req, res) => {
         const isOwner = req.effectiveRole === 'admin';
         const ahoraMs = Date.now();
 
-        // 1. Verificar órdenes en EJECUTANDO_API contra Central One en segundo plano sin frenar la respuesta
+        // 1. Verificar órdenes en EJECUTANDO_API en segundo plano sin frenar la respuesta
         if (ahoraMs - _lastWorkerQueueCoSyncMs > 2500) {
             _lastWorkerQueueCoSyncMs = ahoraMs;
-            setImmediate(async () => {
-                try {
-                    const enEjecucion = await Order.find({ status: 'EJECUTANDO_API' }).limit(10);
-                    if (enEjecucion.length === 0) return;
-
-                    const headersCO = obtenerHeadersCentralOne();
-                    const settingsDoc = await StoreSettings.findOne({ key: 'main_settings' }).select('arbitrageBaseCards').lean();
-                    const poolCards = settingsDoc ? (settingsDoc.arbitrageBaseCards || []) : [];
-
-                    for (const ordExec of enEjecucion) {
-                        if (activeOrderProcessingLocks.has(ordExec.orderId)) continue;
-                        const algoSt = ordExec.algoExecutionState || null;
-                        const codigosGuardados = [
-                            ...((algoSt && Array.isArray(algoSt.ownStockCodesReserved)) ? algoSt.ownStockCodesReserved : []),
-                            ...((algoSt && Array.isArray(algoSt.deliveredCodesList)) ? algoSt.deliveredCodesList : [])
-                        ];
-
-                        if (ordExec.deliveredCode || (algoSt && Number(algoSt.totalCardsExpected) > 0 && codigosGuardados.length >= Number(algoSt.totalCardsExpected))) {
-                            ordExec.status = 'ENTREGADO';
-                            ordExec.progressPercent = 100;
-                            if (!ordExec.deliveredCode && codigosGuardados.length > 0) {
-                                ordExec.deliveredCode = Array.from(new Set(codigosGuardados)).join('  |  ');
-                            }
-                            ordExec.statusMessage = '¡Tu pedido ha sido entregado automáticamente con éxito!';
-                            ordExec.completedAt = ordExec.completedAt || new Date();
-                            await ordExec.save();
-                            _ramOperatorTotalsTs = 0;
-                            continue;
-                        }
-
-                        if (headersCO && ordExec.apiOrderId && !ordExec.apiOrderId.startsWith('VAULT-') && !ordExec.apiOrderId.startsWith('INTERNAL-') && !ordExec.apiOrderId.startsWith('API-') && !ordExec.apiOrderId.startsWith('kz-ord-')) {
-                            try {
-                                const esSteamOrd = String(ordExec.productSlug || '').toLowerCase().includes('steam') || String(algoSt?.platformGroup || '').toLowerCase() === 'steam';
-                                const check = await verificarYExtraerEntregaCentralOne(ordExec.apiOrderId, headersCO, poolCards, esSteamOrd, 0, algoSt);
-
-                                if (check.state === 'COMPLETED') {
-                                    const vistosRaw = new Set();
-                                    const todos = [];
-                                    [...codigosGuardados, ...(check.codigosPlanos || [])].forEach(c => {
-                                        const rk = extraerCodigoCrudoDeTextoFormateado(c);
-                                        if (rk && !vistosRaw.has(rk)) {
-                                            vistosRaw.add(rk);
-                                            todos.push(c);
-                                        }
-                                    });
-                                    ordExec.status = 'ENTREGADO';
-                                    ordExec.progressPercent = 100;
-                                    ordExec.deliveredCode = todos.length > 0 ? todos.join('  |  ') : check.deliveredCode;
-                                    ordExec.statusMessage = '¡Tu pedido ha sido entregado automáticamente con éxito!';
-                                    ordExec.completedAt = new Date();
-                                    if (algoSt) {
-                                        algoSt.deliveredCodesList = todos;
-                                        algoSt.deliveredCardsCount = todos.length;
-                                        ordExec.algoExecutionState = algoSt;
-                                        ordExec.markModified('algoExecutionState');
-                                    }
-                                    await ordExec.save();
-                                    _ramOperatorTotalsTs = 0;
-                                } else if (check.state === 'PROCESSING') {
-                                    if (!activeCentralOnePollers.has(ordExec.orderId)) {
-                                        programarSeguimientoOrdenCentralOne(ordExec.orderId, ordExec.apiOrderId);
-                                    }
-                                } else if (check.state === 'FAILED' || check.state === 'PARTIAL_REFUNDED') {
-                                    if (algoSt && algoSt.isAlgorithmOrder) {
-                                        if (!activeCentralOnePollers.has(ordExec.orderId)) {
-                                            programarSeguimientoOrdenCentralOne(ordExec.orderId, ordExec.apiOrderId);
-                                        }
-                                    } else {
-                                        ordExec.status = 'ERROR_API';
-                                        ordExec.statusMessage = 'Pago verificado. El proveedor reportó una demora en el servidor del juego; un operador reintentará tu entrega.';
-                                        ordExec.workerNotes = `⚠️ Central One reembolsó/canceló el intento (${check.failureCode || 'fallo'}): ${check.errorMsg || 'Puedes reintentar el envío.'}`;
-                                        ordExec.apiOrderId = '';
-                                        await ordExec.save();
-                                        _ramOperatorTotalsTs = 0;
-                                    }
-                                }
-                            } catch (eCheck) {}
-                        }
-                    }
-                } catch (eBg) {}
+            setImmediate(() => {
+                if (typeof barridoAutomaticoOrdenesEnEjecucionKZ === 'function') {
+                    barridoAutomaticoOrdenesEnEjecucionKZ().catch(() => {});
+                }
             });
         }
 
@@ -8581,67 +8804,20 @@ app.get('/api/worker/queue', verificarTrabajadorOAdmin, async (req, res) => {
             global._ramWorkersListTs = ahoraMs;
         }
 
-        const projectionCola = '-costUSD -apiRawResponse -internalAccountLogin.accountPass -algoExecutionState.pendingReplacementBody -algoExecutionState.perGamePlans';
-
-        // 2. Conteo Histórico Real por Operador vía Aggregation de MongoDB (Tarda 4ms sin descargar 5,000 documentos)
-        if (!_ramOperatorTotalsCache || (ahoraMs - _ramOperatorTotalsTs > 8000)) {
-            const aggRows = await Order.aggregate([
-                { $match: { status: { $in: ['ENTREGADO', 'RECHAZADO', 'EN_REVISION', 'EN_PROCESO', 'EJECUTANDO_API', 'ERROR_API'] }, isWaitingBinanceAuto: { $ne: true } } },
-                {
-                    $project: {
-                        status: 1,
-                        claimed: { $toLower: { $ifNull: ['$claimedByWorker', ''] } },
-                        approved: { $toLower: { $ifNull: ['$approvedByWorker', ''] } },
-                        reviewed: { $toLower: { $ifNull: ['$reviewedByWorker', ''] } }
-                    }
-                },
-                {
-                    $group: {
-                        _id: { status: '$status', claimed: '$claimed', approved: '$approved', reviewed: '$reviewed' },
-                        count: { $sum: 1 }
-                    }
-                }
-            ]).catch(() => []);
-
-            const totalsMap = {};
-            const ensureOp = (k) => {
-                if (!totalsMap[k]) totalsMap[k] = { approved: 0, rejected: 0, review: 0, claimed: 0, all: 0 };
-            };
-
-            aggRows.forEach(row => {
-                const { status, claimed, approved, reviewed } = row._id || {};
-                const cnt = Number(row.count) || 0;
-                let opKey = '__AUTO_OR_OWNER__';
-                if (claimed && claimed.includes('@')) opKey = claimed;
-                else if (approved && approved.includes('@') && !approved.startsWith('auto-')) opKey = approved;
-                else if (reviewed && reviewed.includes('@')) opKey = reviewed;
-
-                ensureOp(opKey);
-                if (status === 'ENTREGADO') {
-                    totalsMap[opKey].approved += cnt;
-                    totalsMap[opKey].all += cnt;
-                } else if (status === 'RECHAZADO') {
-                    totalsMap[opKey].rejected += cnt;
-                    totalsMap[opKey].all += cnt;
-                } else if (status === 'EN_REVISION') {
-                    totalsMap[opKey].review += cnt;
-                    totalsMap[opKey].all += cnt;
-                } else if (claimed) {
-                    totalsMap[opKey].claimed += cnt;
-                    totalsMap[opKey].all += cnt;
-                }
-            });
-
-            _ramOperatorTotalsCache = totalsMap;
-            _ramOperatorTotalsTs = ahoraMs;
+        // 2. Totales por operador en RAM (si ya existe caché, responde en 0ms y refresca en segundo plano)
+        if (!_ramOperatorTotalsCache) {
+            await actualizarTotalesOperadoresEnRAM();
+        } else if (ahoraMs - _ramOperatorTotalsTs > 10000) {
+            setImmediate(() => { actualizarTotalesOperadoresEnRAM().catch(() => {}); });
         }
 
-        // 3. CONSULTA DIRECTA EN TIEMPO REAL A MONGODB (ÍNDICE { status: 1, fecha: -1 } ➔ 12 milisegundos, CERO CACHÉ CONGELADA)
+        const projectionCola = '-costUSD -apiRawResponse -internalAccountLogin.accountPass -algoExecutionState.pendingReplacementBody -algoExecutionState.perGamePlans';
+        const escaparRx = (str) => String(str || '').replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+
         let promesasOrdenes = [];
 
         if (qBusqueda) {
-            const esc = qBusqueda.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-            const rx = new RegExp(esc, 'i');
+            const rx = new RegExp(escaparRx(qBusqueda), 'i');
             promesasOrdenes = [
                 Order.find({
                     isWaitingBinanceAuto: { $ne: true },
@@ -8658,7 +8834,6 @@ app.get('/api/worker/queue', verificarTrabajadorOAdmin, async (req, res) => {
                 }).sort({ fecha: -1 }).limit(120).select(projectionCola).lean()
             ];
         } else {
-            // Traer SIEMPRE el 100% de las órdenes activas en vivo + las N cerradas de cada operador (45 por defecto = 3 páginas)
             const workersEmails = (global._ramWorkersListCache || []).map(w => String(w.email || '').trim().toLowerCase()).filter(Boolean);
             const operadoresParaCerradas = isOwner ? Array.from(new Set([workerEmail, ...workersEmails])) : [workerEmail];
 
@@ -8669,17 +8844,22 @@ app.get('/api/worker/queue', verificarTrabajadorOAdmin, async (req, res) => {
                 }).sort({ fecha: -1 }).limit(200).select(projectionCola).lean(),
                 ...operadoresParaCerradas.map(em => {
                     const esAdminTarget = isOwner && em === workerEmail;
+                    const rxOp = new RegExp(`^\\s*${escaparRx(em)}\\s*$`, 'i');
                     const filtroOp = esAdminTarget
                         ? {
                             status: { $in: ['ENTREGADO', 'RECHAZADO'] },
                             $or: [
-                                { claimedByWorker: em },
+                                { claimedByWorker: { $regex: rxOp } },
                                 { claimedByWorker: { $in: ['', null] }, approvedByWorker: { $in: [em, 'AUTO-TOKEMS-API', 'AUTO-BINANCE-PAY', ''] } }
                             ]
                         }
                         : {
                             status: { $in: ['ENTREGADO', 'RECHAZADO'] },
-                            $or: [{ claimedByWorker: em }, { approvedByWorker: em }, { reviewedByWorker: em }]
+                            $or: [
+                                { claimedByWorker: { $regex: rxOp } },
+                                { approvedByWorker: { $regex: rxOp } },
+                                { reviewedByWorker: { $regex: rxOp } }
+                            ]
                         };
                     return Order.find(filtroOp).sort({ fecha: -1 }).limit(limiteCerradas).select(projectionCola).lean();
                 })
@@ -8705,30 +8885,6 @@ app.get('/api/worker/queue', verificarTrabajadorOAdmin, async (req, res) => {
 
         let orders = Array.from(mapaUnicoOrdenes.values()).sort((a, b) => new Date(b.fecha) - new Date(a.fecha));
 
-        const pendientesSinApartarCount = orders.filter(o =>
-            (o.status === 'EN_PROCESO' || o.status === 'ERROR_API') &&
-            !o.isWaitingBinanceAuto &&
-            !o.claimedByWorker &&
-            !String(o.approvedByWorker || '').toUpperCase().startsWith('AUTO-') &&
-            !o.paidWithTokems &&
-            !o.binanceCheckoutId
-        ).length;
-
-        const firmaActivas = orders.slice(0, 40).map(o =>
-            `${o.orderId}:${o.status}:${o.claimedByWorker || ''}:${(o.deliveredCode || '').length}`
-        ).join('|');
-        const topTk = _ramQueueAllTicketsCache[0];
-        const versionActualCola = `qv_L${limiteCerradas}_Q${qBusqueda}_${orders.length}_${pendientesSinApartarCount}_${firmaActivas}_${_ramQueueAllTicketsCache.length}_${topTk ? `${topTk.ticketId}:${topTk.status}:${(topTk.messages || []).length}` : '0'}`;
-
-        if (knownVersion && String(knownVersion).trim() === versionActualCola) {
-            return res.json({
-                success: true,
-                notModified: true,
-                version: versionActualCola,
-                pendientesCount: pendientesSinApartarCount
-            });
-        }
-
         if (statusFilter && statusFilter !== 'TODAS') {
             orders = orders.filter(o => o.status === statusFilter);
         }
@@ -8740,6 +8896,32 @@ app.get('/api/worker/queue', verificarTrabajadorOAdmin, async (req, res) => {
                 const reviewed = String(o.reviewedByWorker || '').trim().toLowerCase();
                 const esSinApartarActiva = (o.status === 'EN_PROCESO' || o.status === 'ERROR_API' || o.status === 'EJECUTANDO_API') && !claimed;
                 return esSinApartarActiva || claimed === workerEmail || approved === workerEmail || reviewed === workerEmail;
+            });
+        }
+
+        const pendientesSinApartarCount = orders.filter(o =>
+            (o.status === 'EN_PROCESO' || o.status === 'ERROR_API') &&
+            !o.isWaitingBinanceAuto &&
+            !o.claimedByWorker &&
+            !String(o.approvedByWorker || '').toUpperCase().startsWith('AUTO-') &&
+            !o.paidWithTokems &&
+            !o.binanceCheckoutId
+        ).length;
+
+        const totWorker = (_ramOperatorTotalsCache && _ramOperatorTotalsCache[workerEmail]) ? _ramOperatorTotalsCache[workerEmail].all : 0;
+        const firmaActivas = orders.slice(0, 40).map(o =>
+            `${o.orderId}:${o.status}:${o.claimedByWorker || ''}:${(o.deliveredCode || '').length}`
+        ).join('|');
+        const topTk = _ramQueueAllTicketsCache[0];
+        const versionActualCola = `qv_${workerEmail}_L${limiteCerradas}_Q${qBusqueda}_T${totWorker}_${orders.length}_${pendientesSinApartarCount}_${firmaActivas}_${_ramQueueAllTicketsCache.length}_${topTk ? `${topTk.ticketId}:${topTk.status}:${(topTk.messages || []).length}` : '0'}`;
+
+        if (knownVersion && String(knownVersion).trim() !== '0' && String(knownVersion).trim() === versionActualCola) {
+            return res.json({
+                success: true,
+                notModified: true,
+                version: versionActualCola,
+                operatorTotals: _ramOperatorTotalsCache || {},
+                pendientesCount: pendientesSinApartarCount
             });
         }
 
