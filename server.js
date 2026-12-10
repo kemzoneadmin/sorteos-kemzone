@@ -2468,9 +2468,29 @@ async function verificarYExtraerEntregaCentralOne(coOrderId, headers, poolCards 
         });
     };
 
-    const requierePinCodigo = Boolean(esSteamOrder || (algoState && algoState.isAlgorithmOrder) || lines.some(l => !l.target_payload));
+// 🔍 Detectar con precisión si el pedido en Central One es una Recarga Directa por ID vs. un Código PIN / Gift Card
+    const { tieneCacheAPI, mapaCO_Id, mapaCO_Sku } = obtenerIndicesCatalogoEnRAM(_ramCentralOneCatalogCache);
+    const esRecargaDirectaPorId = lines.some(l => {
+        if (l.target || l.target_payload || l.player_id) return true;
+        const catId = String(l.catalog_item_id || l.product_id || '').trim();
+        const skuUp = String(l.sku || '').trim().toUpperCase();
+        if (tieneCacheAPI) {
+            const itemCat = (catId && mapaCO_Id[catId]) || (skuUp && mapaCO_Sku[skuUp]);
+            if (itemCat && itemCat.requires_target === true && Array.isArray(itemCat.target_fields) && itemCat.target_fields.length > 0) {
+                return true;
+            }
+        }
+        const txtLinea = `${productNameHint || ''} ${l.product_name || ''} ${l.name || ''} ${skuUp}`.toLowerCase();
+        return /por id|por uid|recarga directa|free fire|free-fire|blood strike|blood-strike|bloodstrike|mobile legends|mlbb|genshin|honkai|brawl stars|clash royale|clash of clans|pubg|arena breakout|delta force|wild rift|call of duty|codm|albion/i.test(txtLinea);
+    });
 
-    if (totalDeliveredCount > 0 || esCompletadaCO || st === 'partially_completed') {
+    const requierePinCodigo = !esRecargaDirectaPorId && Boolean(
+        esSteamOrder ||
+        (algoState && algoState.isAlgorithmOrder) ||
+        /gift|card|wallet|pin|steam|playstation|psn|nintendo|eshop|xbox|roblox|robux|minecraft|windows|fortnite|epic games/i.test(`${productNameHint || ''} ${platGrupo} ${lines.map(l => `${l.product_name || ''} ${l.sku || ''}`).join(' ')}`)
+    );
+
+    if (!esRecargaDirectaPorId && (totalDeliveredCount > 0 || esCompletadaCO || st === 'partially_completed')) {
         await extraerCodigosDesdeEndpointOLineas();
         if (esCompletadaCO && codigosPlanos.length === 0 && requierePinCodigo) {
             await new Promise(r => setTimeout(r, 900));
@@ -2515,18 +2535,22 @@ async function verificarYExtraerEntregaCentralOne(coOrderId, headers, poolCards 
     });
 
     if (esCompletadaCO) {
-        // 🔒 Candado estricto: si la orden es de Código/PIN (como Steam 0,60 USD) y Central One aún no devolvió el string del código, NO cerrarla con "PEDIDO COMPLETADO (CO-ORD-...)"
+        // Si es una Gift Card / PIN (no recarga por ID), dar margen a que /codes entregue el PIN, pero solo durante los primeros 25 segundos de creada la orden en Central One para que jamás quede atrapada
         if (requierePinCodigo && codigosPlanos.length === 0) {
-            return {
-                state: 'PROCESSING',
-                codigosPlanos: [],
-                codigosPorItem: [],
-                missingLineItems,
-                deliveredCardsCount: 0,
-                totalCardsRequested: totalRequestedCount,
-                referenceCode: coOrder.reference_code || coOrderId,
-                raw: coOrder
-            };
+            const fechaCompletadoMs = new Date(coOrder.completed_at || coOrder.updated_at || coOrder.created_at || 0).getTime();
+            const recienCompletada = fechaCompletadoMs > 0 && (Date.now() - fechaCompletadoMs < 25000);
+            if (recienCompletada) {
+                return {
+                    state: 'PROCESSING',
+                    codigosPlanos: [],
+                    codigosPorItem: [],
+                    missingLineItems,
+                    deliveredCardsCount: 0,
+                    totalCardsRequested: totalRequestedCount,
+                    referenceCode: coOrder.reference_code || coOrderId,
+                    raw: coOrder
+                };
+            }
         }
 
         const textoFinal = codigosPlanos.length > 0
